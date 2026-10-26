@@ -9,21 +9,39 @@ reading: **reference** describes how Mercury behaves today and is kept current;
 investigation, kept because the reasoning and the negative results are worth
 having — they are not updated as the code moves on.
 
+## Releases
+
+| Document | What it covers |
+|---|---|
+| [RELEASE-1.9.21.md](RELEASE-1.9.21.md) | **1.9.21 talks to 1.9.20.** The fix for a session whose link falls below the control mode (Pat stalling at `FF>`, #431), MFSK-only transmit for FSK-only radios, the Hermes-Lite 2 backend, and the Mac App Store package. |
+| [RELEASE-1.9.20.md](RELEASE-1.9.20.md) | **1.9.20 does not talk to 1.9.19 on the air.** The 2.0 architecture: a ladder that starts where the SNR says and falls back fast, quicker connect and teardown, a 500 Hz MFSK floor, high-Doppler channels, and what was tested. Android and iOS as technology previews. |
+| [RELEASE-1.9.19.md](RELEASE-1.9.19.md) | **1.9.19 does not talk to 1.9.18 on the air.** MFSK moved to the centre of the passband (1500 Hz), what an operator sees with mixed versions, and what was tested on air. |
+| [RELEASE-1.9.18.md](RELEASE-1.9.18.md) | What changed since 1.9.17 and what to check before upgrading, with 1.9.17 and 1.9.18 measured side by side on real modems and on air. |
+| [UPGRADING-TO-1.9.18.md](UPGRADING-TO-1.9.18.md) | **Read before upgrading:** 1.9.18 does not talk to 1.9.x on the air. What an operator sees with mixed versions, how to upgrade a network, and what was tested before the release. |
+
 ## Reference — how Mercury works
 
 | Document | What it covers |
 |---|---|
-| [ARQ.md](ARQ.md) | The ARQ data link: state machine, frame formats, timers, mode ladder, and the OTA tuning guide. The main architecture document. |
+| [CAROUSEL-ARQ.md](CAROUSEL-ARQ.md) | The ARQ data link: the connect (CALL2 frames), the erasure-coded carousel that every session runs, the MFSK floor, the bandwidth caps, and the wire formats. The main architecture document. |
+| [CAROUSEL-SPEC.md](CAROUSEL-SPEC.md) | The carousel specified rule by rule, from the code: state, messages, timers, transitions and invariants. |
+| [CAROUSEL-TURNS.md](CAROUSEL-TURNS.md) | Who may key when: the caller's timers and the callee's slots, and the timed TLA+ model behind them. |
+| [ARQ.md](ARQ.md) | The connection FSM and the 1.9.x stop-and-wait data plane -- mostly history now; read CAROUSEL-ARQ.md for the current data link. |
 | [TNC.md](TNC.md) | Every TNC command and async status on the control socket. What you need to drive Mercury from your own software. |
-| [MODES.md](MODES.md) | All modulation modes with measured bandwidth, payload, FEC and delivery rates — including the Mercury-specific DATAC15/16/17 and QAM16C2. |
+| [WEBSOCKET_API.md](WEBSOCKET_API.md) | The WebSocket UI API end to end: transport, every command, every event, reply and error, and the binary waterfall frame. |
+| [MODES.md](MODES.md) | All modulation modes by index, where each is used, and measured bandwidth, payload, FEC and delivery rates — including the Mercury-specific DATAC15/16/17, MFSK and QAM16C2. |
 | [BROADCAST-WIRE-FORMAT.md](BROADCAST-WIRE-FORMAT.md) | The broadcast plane on the wire: frame layout, RaptorQ symbol sizing, and mode agreement. |
-| [watterson_model.md](watterson_model.md) | The HF channel simulator used for every measurement in these docs, and how its noise axis is calibrated. |
+| [CHANNEL-MODEL.md](CHANNEL-MODEL.md) | The Watterson HF channel simulator as it is today: the Gaussian Doppler spectrum of CCIR 520-2 / ITU-R F.1487, the named presets (`ccir-poor`, `itur-mm`, ...), the legacy Butterworth presets kept for older results, and the validation of every preset: the C unit tests that CI runs, and a dated one-off comparison with MATLAB's channel objects kept as data. |
+| [watterson_model.md](watterson_model.md) | The Watterson simulator's noise axis (how `--No` maps to SNR3k and how that relates to codec2's `ch`), its API, and the double-precision filter state. Its preset table describes the legacy presets; see CHANNEL-MODEL.md for the current model. Not every measurement in these docs used this simulator: `MODES.md` used `ch`. |
 
 ## Guides — doing a particular thing
 
 | Document | What it covers |
 |---|---|
+| [HERMES-LITE-2.md](HERMES-LITE-2.md) | A Hermes-Lite 2 on the network as Mercury's radio and sound card (`-x hl2`): no sound card, CAT or PTT; settings, what goes on the wire, networking, and what was tested. |
 | [RETICULUM.md](RETICULUM.md) | Carrying a Reticulum mesh over HF, via the broadcast port or an ARQ backbone. |
+| [JNOS.md](JNOS.md) | JNOS 2.0 over Mercury's VARA-compatible TNC: BBS to BBS, and telnet to the other station's Linux with no IP on the air. Bench setup, configs, test transcripts and the problems found. |
+| [BROADCAST-FILE.md](BROADCAST-FILE.md) | Broadcasting a file to whoever is listening, with no return path: the RaptorQ carousel, `bcast_file_tool`, and which modes can carry it. |
 | [MACOS-UNIVERSAL.md](MACOS-UNIVERSAL.md) | Building the self-contained universal macOS app with vendored static Hamlib. |
 | [WINDOWS-SIGNING.md](WINDOWS-SIGNING.md) | Authenticode signing for Windows releases. |
 | [MACOS-VM-GLFW-SOFTWARE-OPENGL.md](MACOS-VM-GLFW-SOFTWARE-OPENGL.md) | Running the Fyne UI on a macOS VM with no GPU. |
@@ -40,6 +58,7 @@ them for reasoning, not for current behaviour.
 
 | Document | The question it answered |
 |---|---|
+| [CAROUSEL-REPORT.md](CAROUSEL-REPORT.md) | Was the carousel with the MFSK floor ready to replace stop-and-wait? On-air and simulator results, what broke on the way, and the deep-fade collisions still open. |
 | [HARQ-FINDINGS.md](HARQ-FINDINGS.md) | Does soft-combining repeated frames actually rescue a link at the fading cliff? (Yes — roughly half the frames, where single-shot delivers none.) |
 | [FADE-CLIFF-DECISION.md](FADE-CLIFF-DECISION.md) | Should the S1 fade-cliff fix be merged? Simulation evidence behind the decision. |
 | [SPEED-REGRESSION-FINDINGS.md](SPEED-REGRESSION-FINDINGS.md) | Why a pre-2.0 build was slower than v1.9.9 on the bench — FEC under fading and gear-shift oscillation, not the guard intervals everyone suspected. |

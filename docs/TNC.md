@@ -100,11 +100,19 @@ BW2750\r
 
 **Response:** `OK\r` on success, `WRONG\r` on error.
 
-- **BW2300** — Full bandwidth.  Allows gear-shifting up to DATAC1 (510 bytes/frame).
-- **BW500** — Narrow bandwidth.  Restricts the maximum payload mode to DATAC3/DATAC4.
-- **BW2750** — Tactical mode token accepted for VARA compatibility. Mercury
-  currently uses the same payload-mode ceiling as **BW2300**, but preserves
-  `2750` as a negotiated/reporting token.
+- **BW2300** — Full bandwidth: the whole rung ladder, MFSK, DATAC15, DATAC4,
+  DATAC3, DATAC1, DATAC17 and QAM16C2.
+- **BW500** — Narrow bandwidth: MFSK, DATAC15, DATAC4 and DATAC3.  The
+  wideband rungs (DATAC1, DATAC17, QAM16C2, 1.7–2.1 kHz) are not used.
+  DATAC3 occupies 562 Hz and the MFSK floor 1000 Hz; both are kept, the
+  floor for its reach.
+- **BW2750** — Accepted for VARA compatibility, negotiated and reported as
+  `2750`.  No rung is wider than 2.1 kHz yet, so it has the same ladder as
+  **BW2300**.
+
+The cap holds in both directions for the whole session, from the start rung
+the ACCEPT names onward (`car_max_level_for_bw` in `datalink_arq/carousel.c`).
+A `BW` command during a session applies to the next one.
 
 During connection setup, Mercury advertises the local BW token in `CALL` and
 returns the negotiated token in `ACCEPT`. If either side is `BW500`, the session
@@ -171,8 +179,9 @@ CONNECT <mycall> <theircall>\r
 
 **Response:** `OK\r` if the command was accepted, `WRONG\r` on error.
 
-Mercury will transmit CALL frames on DATAC16 (the control mode), advertising
-the local BW token,
+Mercury will transmit CALL frames on DATAC16 (the control mode) -- the first
+two, then MFSK and DATAC16 alternately, so a station that cannot hear DATAC16
+is still reached -- advertising the local BW token,
 and wait for an ACCEPT carrying the negotiated session BW.
 On success, the asynchronous response
 `CONNECTED <sourcecall> <destcall> <bandwidth>\r` is sent on the control port,
@@ -219,8 +228,7 @@ asynchronous response `DISCONNECTED\r` is sent on the control port.
 
 ### ABORT
 
-Dirty disconnect — immediately flush all buffers and terminate the session
-without air-side teardown.  The remote peer will time out.
+Dirty disconnect — drop everything still held and end the session at once.
 
 ```
 ABORT\r
@@ -228,8 +236,13 @@ ABORT\r
 
 **Response:** `OK\r` if the command was accepted, `WRONG\r` on error.
 
-Unlike `DISCONNECT`, `ABORT` does not send any over-the-air DISCONNECT
-frames and clears all pending TX data immediately.
+`DISCONNECT` first delivers what is still queued: unsent bytes, and the
+pieces the peer has not yet confirmed.  `ABORT` does not wait.  It discards
+the unsent TX data, the unconfirmed pieces and received data not yet read,
+then sends the
+DISCONNECT frames straight away (after any frame already on the air), so
+the peer is told rather than left to time out.  `DISCONNECTED\r` is sent
+on the control port at once, as for `DISCONNECT`.
 
 ---
 
@@ -292,14 +305,18 @@ Query the current throughput estimate.
 BITRATE\r
 ```
 
-**Response:** `BITRATE (<speed_level>) <bps> BPS\r` on the control port.
+**Response:** `BITRATE (<code>) <bps> BPS\r` on the control port.  `<code>`
+names the mode on the air: 1 DATAC1, 3 DATAC3, 4 DATAC4, 15 DATAC15,
+17 DATAC17, 25 QAM16C2, 100 MFSK.
 
 ---
 
 ### RETRIES
 
-Override the amount of retries Mercury will try to connect or retry a transmission before giving up.
-Setting to 0 should revert to the defined values in datalink_arq/arq_protocol.h.
+Override how many times Mercury repeats a CALL or an ACCEPT before giving up
+on a connect.  Setting to 0 reverts to the defaults in
+datalink_arq/arq_protocol.h.  (A connected session's own limits are the
+carousel's; this does not change them.)
 
 ```
 RETRIES 10\r
@@ -310,11 +327,10 @@ RETRIES 10\r
 ### CALLINT
 
 Override the interval in **whole seconds** between successive CALL/ACCEPT
-frame retries during connection setup.  This has no effect on other control
-frame timing (keepalive, disconnect, turn request) or on data frame retry
-timing once a session is established.
+frame retries during connection setup.  This has no effect on the
+DISCONNECT's timing or on a session once it is established.
 
-Send `0` to restore the compiled default (7 seconds).  The minimum
+Send `0` to restore the compiled default (8 seconds).  The minimum
 enforced value is 4 seconds; values below 4 are clamped to 4 to avoid
 firing a retry before a valid ACCEPT can return over the air.
 
@@ -348,21 +364,74 @@ for an index that is out of range or not switchable at runtime.
 Two limits are worth knowing:
 
 * **Only accepted while the ARQ link is idle** (disconnected or listening).
-  During a session the ARQ mode ladder owns the payload mode and would
+  During a session the carousel owns the payload mode and would
   overwrite an operator setting within one RX-loop iteration, so the command
   answers `BUSY\r` rather than silently accepting a setting that is about to
   be discarded.
 * **Only the pooled payload modes are runtime-switchable:** indexes 0
-  (DATAC1), 1 (DATAC3), 3 (DATAC4), 7 (DATAC15), 9 (DATAC17) and 10
-  (QAM16C2).  DATAC16 is the ARQ control mode, and DATAC0 / DATAC13 / DATAC14
-  / FSK_LDPC have no runtime pool slot — `-m` can still *start* on some of
-  those, but they cannot be selected later, and `MODE` answers `WRONG\r`.
+  (DATAC1), 1 (DATAC3), 3 (DATAC4), 7 (DATAC15), 9 (DATAC17), 10 (QAM16C2),
+  11 (MFSK) and 12 (MFSK500).  DATAC16 is the ARQ control mode, and DATAC0 / DATAC13 /
+  DATAC14 / FSK_LDPC are not payload modes at runtime — `-m` can still
+  *start* on some of those, but they cannot be selected later, and `MODE`
+  answers `WRONG\r`.
 
 This does **not** change how ARQ connections behave.  Every session — inbound
-or outbound — resets its mode ladder to DATAC15 and climbs from there via
-OLLA, so a fast listen mode gives a later connection no head start, and a
-robust one costs it nothing.  Setting the listen mode is about *broadcast*
+or outbound — starts each direction on the rung the connect's SNR supports,
+so a fast listen mode gives a later connection no head start, and a robust
+one costs it nothing.  Setting the listen mode is about *broadcast*
 reception and transmission while idle.
+
+---
+
+### MONITOR
+
+Enable or disable **monitor mode** — the VARA-monitor equivalent: decode every
+Mercury mode in parallel and report each frame that passes its CRC to the host,
+without participating in the link.
+
+```
+MONITOR ON\r
+MONITOR OFF\r
+MONITOR\r
+```
+
+**Response:** `OK\r` on success, `WRONG\r` for an unrecognised argument.  The
+bare query answers `MONITOR ON\r` or `MONITOR OFF\r`.
+
+While monitor mode is on, the RX path runs one decoder per mode
+(DATAC16, DATAC15, DATAC13, DATAC4, DATAC3, DATAC1, DATAC17, QAM16C2 and
+MFSK) so a frame is heard whatever speed the transmitting station is using.
+Each decoded frame produces an asynchronous `MONITOR ...` line on the control
+port (see [Asynchronous Responses](#asynchronous-responses-mercury--client)).
+
+Monitor mode is **read-only**.  The monitor decoders are separate codec
+instances that never feed the ARQ state machine, so nothing is acknowledged,
+no connect is auto-accepted, and the transmitter is never keyed on account of
+what is heard.  The normal ARQ and broadcast planes keep running underneath,
+so `LISTEN ON` / `CONNECT` still work exactly as before — the monitor is
+purely additive.
+
+**What it can and cannot see.**  A monitor station hears frames that carry a
+plain CRC: `CALL`/`ACCEPT` connect exchanges, `CQ` frames, `DISCONNECT`, and
+broadcast traffic.  A 1.9.x station's frames are shown as from "another
+protocol version".  It does **not** yet decode the **carousel** data plane
+(the only session type), because every in-session carousel frame carries
+the session's CRC seed, which the monitor's decoders do not apply, so those
+frames fail CRC and are not reported.  Watching a pair of `mercuryv2` stations, the monitor
+therefore shows the connect, the disconnect and any CQ/broadcast, but nothing
+of the data exchange in between.  Following carousel sessions (recovering the
+seed from the `CALL`/`ACCEPT` and decoding the carousel framing) is planned as
+a follow-up.
+
+**CPU cost.**  Monitor mode trades CPU for coverage: each of the nine decoders
+is a full OFDM/MFSK demodulator.  Measured idle on x86 through the FIFO
+backend, `MONITOR ON` takes roughly four times the CPU of `MONITOR OFF`
+(~12 % of a core → ~51–56 %), and returns to ~12 % on `MONITOR OFF`.  By the
+usual Pi 4/x86 ratio that is on the order of 1.3–1.5 Raspberry Pi 4 cores, so
+a small single-board station should enable it deliberately rather than leave it
+running.  Two of the nine decoders (DATAC16 and MFSK) duplicate decoders the
+modem already runs while idle; reusing their output would claw back part of
+that cost and is a possible optimisation.
 
 ---
 
@@ -421,6 +490,7 @@ These are sent on the **control port** without a preceding command.
 | `CANCELPENDING\r`                           | Pending incoming connect cancelled or outgoing CQ TX completed |
 | `CONNECTED <sourcecall> <destcall> <bandwidth>\r` | ARQ session established                |
 | `CQFRAME <sourcecall> <bandwidth>\r`        | Compact CQ frame decoded                     |
+| `MONITOR <mode> <kind> <detail> SNR=<snr>\r` | A frame decoded by monitor mode (passive)    |
 | `DISCONNECTED\r`                            | ARQ session ended                            |
 | `PTT ON\r`                                  | Radio transmitter keyed                      |
 | `PTT OFF\r`                                 | Radio transmitter unkeyed                    |
@@ -464,6 +534,40 @@ the session, and `<destcall>` is always the station that was called.
 Sent when Mercury decodes a compact CQ frame on the air.
 `<sourcecall>` is the transmitting station and `<bandwidth>` is the BW token
 advertised inside that CQ frame (`500`, `2300`, or `2750`).
+
+### MONITOR
+
+Sent once per frame that monitor mode decoded, on the control port:
+
+```
+MONITOR DATAC16 CALL FROM=K7EK BW=2300 SID=42 SNR=18.1\r
+MONITOR DATAC16 ACCEPT BW=2300 SID=42 START=3 SNR=17.9\r
+MONITOR DATAC16 DISCONNECT SID=42 SNR=18.4\r
+```
+
+`<mode>` is the mode the frame decoded on (`DATAC16`, `DATAC15`, `DATAC13`,
+`DATAC4`, `DATAC3`, `DATAC1`, `DATAC17`, `QAM16C2` or `MFSK`).  `<kind>`
+names the frame: `CALL`, `ACCEPT`, `CQ`, `DISCONNECT`, `CONTROL` / `DATA`
+for another protocol version's session frames, `BCAST_CTRL` / `BCAST_DATA`
+for broadcast frames, or `FRAME` when the frame type is unknown.
+
+`<detail>` carries what the monitor could recover:
+
+- `CALL`: `FROM=<src> BW=<bw> SID=<n>` — the destination is not on the
+  wire as a string, only its CRC, so a passive monitor cannot name it
+- `ACCEPT`: `BW=<bw> SID=<n> START=<rung>` — neither callsign is on the wire
+  in full
+- a `CALL`/`ACCEPT` of another protocol version: `another protocol version
+  (Mercury 1.9.x?)`
+- `CQ`: `FROM=<src> BW=<bw>`
+- `DISCONNECT`: `SID=<n>`
+- `CONTROL` / `DATA`: `another protocol version (Mercury 1.9.x?)`
+- broadcast: `LEN=<n>`
+
+`SNR=` is the decoder's signal-to-noise estimate in dB at the moment the frame
+was read (may be `0.0` when unknown).  These lines are display-only telemetry:
+the queue is lossy, so under a flood a line may be dropped rather than stall a
+modem thread.
 
 ### BUSY ON / BUSY OFF
 
@@ -638,5 +742,6 @@ Client                          Mercury
 
 ## See Also
 
-- [ARQ Protocol & Architecture](ARQ.md) — Wire protocol, FSM, gear-shifting, tuning guide.
+- [The carousel data plane](CAROUSEL-ARQ.md) — the ARQ data link and its wire formats.
+- [ARQ Protocol & Architecture](ARQ.md) — the connection FSM; mostly the history of the 1.9.x data plane.
 - [Mercury README](../README.md) — Build instructions, CLI usage, project links.

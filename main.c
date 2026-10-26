@@ -32,6 +32,7 @@
 
 #ifdef _WIN32
 #include <winsock2.h>
+#include <windows.h>
 #endif
 
 
@@ -121,6 +122,22 @@ static void start_forced_exit_thread(void)
 }
 #endif
 
+#ifndef _WIN32
+/* The orderly shutdown's backstop: say which step hung, then die of SIGALRM
+ * as before (write() and raise() are async-signal-safe). */
+static void shutdown_watchdog(int sig)
+{
+    static const char pre[] = "Shutdown watchdog: stuck in ";
+    const char *step = mercury_engine_shutdown_step();
+    if (!step) step = "(not started)";
+    (void)!write(STDERR_FILENO, pre, sizeof(pre) - 1);
+    (void)!write(STDERR_FILENO, step, strlen(step));
+    (void)!write(STDERR_FILENO, "\n", 1);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+#endif
+
 static void handle_termination_signal(int sig)
 {
     (void)sig;
@@ -164,7 +181,7 @@ static void handle_termination_signal(int sig)
     g_signal_count = 1;
     static const char msg[] = "Signal received, shutting down...\n";
     (void)!write(STDERR_FILENO, msg, sizeof(msg) - 1);
-    shutdown_ = true;
+    mercury_stop = true;
 }
 
 /* SIGINT/SIGTERM -> handle_termination_signal.  On POSIX via sigaction, with
@@ -193,6 +210,30 @@ static void install_termination_handlers(void)
     signal(SIGTERM, handle_termination_signal);
 #endif
 }
+
+#ifdef _WIN32
+/* Without -L, Windows has the log the GUI writes: <exe dir>\logs\mercury_engine.log,
+ * appended to.  Run directly, mercury.exe logged only to its console, and
+ * operators had no log to send: field reports came as screen videos (#392,
+ * #393), the log they looked for was the GUI's.  NULL when the directory
+ * cannot be found. */
+static const char *win_default_log_path(void)
+{
+    static char path[MAX_PATH + 32];
+    char dir[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, dir, sizeof dir);
+    if (n == 0 || n >= sizeof dir)
+        return NULL;
+    char *slash = strrchr(dir, '\\');
+    if (!slash)
+        return NULL;
+    *slash = '\0';
+    snprintf(path, sizeof path, "%s\\logs", dir);
+    CreateDirectoryA(path, NULL);          /* there already: fine */
+    snprintf(path, sizeof path, "%s\\logs\\mercury_engine.log", dir);
+    return path;
+}
+#endif
 
 int main(int argc, char *argv[])
 {
@@ -238,16 +279,27 @@ int main(int argc, char *argv[])
 #endif
     }
 
+#ifdef _WIN32
+    if (!cli.log_file_path && (cli.log_file_path = win_default_log_path()) != NULL)
+        printf("Logging to %s (-L chooses another file)\n", cli.log_file_path);
+#endif
+
     /* Bring up the logger before engine init so the banner/printf context and
      * the engine's own startup logs share one destination. */
     if (hermes_log_init(1024) == 0)
     {
-        hermes_log_set_level(cli.cfg.verbose ? HERMES_LOG_LEVEL_DEBUG : HERMES_LOG_LEVEL_INFO);
+        hermes_log_level_t min_level = cli.cfg.trace ? HERMES_LOG_LEVEL_TRACE
+                                      : cli.cfg.verbose ? HERMES_LOG_LEVEL_DEBUG
+                                                        : HERMES_LOG_LEVEL_INFO;
+        hermes_log_set_level(min_level);
         if (cli.log_file_path)
             hermes_log_set_file(cli.log_file_path,
-                                cli.cfg.verbose ? HERMES_LOG_LEVEL_DEBUG : HERMES_LOG_LEVEL_TIMING,
+                                cli.cfg.trace ? HERMES_LOG_LEVEL_TRACE
+                                : cli.cfg.verbose ? HERMES_LOG_LEVEL_DEBUG
+                                                  : HERMES_LOG_LEVEL_TIMING,
                                 cli.log_file_jsonl);
-        HLOGI("main", "Async logger initialized (min_level=%s)", cli.cfg.verbose ? "DEBUG" : "INFO");
+        HLOGI("main", "Async logger initialized (min_level=%s)",
+              cli.cfg.trace ? "TRACE" : cli.cfg.verbose ? "DEBUG" : "INFO");
     }
     else
     {
@@ -258,10 +310,11 @@ int main(int argc, char *argv[])
                             cli.startup_mode, cli.test_mode) != 0)
     {
         fprintf(stderr, "Mercury engine init failed.\n");
+        hermes_log_shutdown();
         return EXIT_FAILURE;
     }
 
-    while (!shutdown_)
+    while (!mercury_stop)
         msleep(500);
 
     /* Diagnosis build only: the answerer never disconnects, so its trace would
@@ -269,10 +322,12 @@ int main(int argc, char *argv[])
     ARQ_TRACE_DUMP("shutdown");
 
 #ifndef _WIN32
+    signal(SIGALRM, shutdown_watchdog);
     alarm(10);
 #endif
 
     mercury_engine_shutdown();
+    hermes_log_shutdown();          /* ours: started above, before the engine */
 
     return 0;
 }

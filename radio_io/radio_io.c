@@ -87,6 +87,19 @@ static const char *ptt_method_name(ptt_method_t method)
 /* ------------------------------------------------------------------------- */
 /* Hamlib backend                                                            */
 
+/* radio_io_set_usb_fd(): one "usb:..." device and the descriptor for it. */
+static char g_usb_device[256];
+static int g_usb_fd = -1;
+static pthread_mutex_t g_usb_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void radio_io_set_usb_fd(const char *device, int fd)
+{
+    pthread_mutex_lock(&g_usb_lock);
+    snprintf(g_usb_device, sizeof(g_usb_device), "%s", fd >= 0 && device ? device : "");
+    g_usb_fd = fd >= 0 && device ? fd : -1;
+    pthread_mutex_unlock(&g_usb_lock);
+}
+
 #ifdef HAVE_HAMLIB
 static RIG *g_radio = NULL;
 
@@ -110,11 +123,64 @@ static const char *radio_io_model_name(rig_model_t model)
     return name ? name : "this rig";
 }
 
-static void radio_io_apply_hamlib_conf(RIG *radio, rig_model_t model,
-                                       const char *device_path,
-                                       int serial_speed)
+/* Configuration tokens are held as long: Hamlib 4.5 calls the type token_t,
+ * 4.6 on hamlib_token_t with token_t kept only as a compatibility alias, and
+ * both are typedefs of long. */
+static void radio_io_set_conf_cb(const char *key, const char *value, void *ctx)
 {
-    int rc;
+    RIG *radio = (RIG *)ctx;
+    long tok = rig_token_lookup(radio, key);
+    if (tok == RIG_CONF_END)
+    {
+        HLOGW(RADIO_LOG_TAG, "hamlib_conf: '%s' is not a Hamlib setting for this rig", key);
+        return;
+    }
+    int rc = rig_set_conf(radio, tok, value);
+    if (rc != RIG_OK)
+        HLOGW(RADIO_LOG_TAG, "hamlib_conf: %s=%s refused: %d", key, value, rc);
+    else
+        HLOGI(RADIO_LOG_TAG, "hamlib_conf: %s=%s", key, value);
+}
+
+/* The current value of a Hamlib setting, or "" if it cannot be read.
+ * rig_get_conf2 (Hamlib 4.5 on) is told the buffer size; rig_get_conf, which
+ * assumed 128 bytes, is deprecated from 4.7. */
+static const char *radio_io_get_conf(RIG *radio, const char *key, char *buf, int len)
+{
+    buf[0] = '\0';
+    long tok = rig_token_lookup(radio, key);
+    if (tok == RIG_CONF_END || rig_get_conf2(radio, tok, buf, len) != RIG_OK)
+        buf[0] = '\0';
+    return buf;
+}
+
+/* Returns which of RTS (1) and DTR (2) it held low by default. */
+
+static bool radio_io_usb_fd_for(const char *device, char *out, size_t len)
+{
+    bool hit;
+    pthread_mutex_lock(&g_usb_lock);
+    hit = g_usb_fd >= 0 && !strcmp(device, g_usb_device);
+    if (hit)
+        snprintf(out, len, "usbfd:%d", g_usb_fd);
+    pthread_mutex_unlock(&g_usb_lock);
+    return hit;
+}
+
+static int radio_io_apply_hamlib_conf(RIG *radio, rig_model_t model,
+                                      const char *device_path,
+                                      int serial_speed,
+                                      const char *hamlib_conf)
+{
+    int rc, defaulted = 0;
+    bool serial = radio_io_port_kind(model) == RADIO_PORT_KIND_SERIAL;
+
+    char usbfd[32];
+    if (device_path && radio_io_usb_fd_for(device_path, usbfd, sizeof(usbfd)))
+    {
+        HLOGI(RADIO_LOG_TAG, "%s: the USB device the UI opened, %s", device_path, usbfd);
+        device_path = usbfd;
+    }
 
     if (device_path && device_path[0])
     {
@@ -124,25 +190,63 @@ static void radio_io_apply_hamlib_conf(RIG *radio, rig_model_t model,
             HLOGW(RADIO_LOG_TAG, "rig_set_conf(rig_pathname) failed: %d", rc);
     }
 
-    if (serial_speed <= 0)
-        return;
-
-    if (radio_io_port_kind(model) != RADIO_PORT_KIND_SERIAL)
-    {
+    if (serial_speed > 0 && !serial)
         HLOGI(RADIO_LOG_TAG,
               "hamlib_serial_speed=%d ignored: %s is not a serial rig",
               serial_speed, radio_io_model_name(model));
-        return;
+    else if (serial_speed > 0)
+    {
+        char rate[16];
+        snprintf(rate, sizeof(rate), "%d", serial_speed);
+        rc = rig_set_conf(radio, rig_token_lookup(radio, "serial_speed"), rate);
+        if (rc != RIG_OK)
+            HLOGW(RADIO_LOG_TAG, "rig_set_conf(serial_speed) failed: %d", rc);
+        else
+            HLOGI(RADIO_LOG_TAG, "Hamlib serial speed overridden to %d baud",
+                  serial_speed);
     }
 
-    char rate[16];
-    snprintf(rate, sizeof(rate), "%d", serial_speed);
-    rc = rig_set_conf(radio, rig_token_lookup(radio, "serial_speed"), rate);
-    if (rc != RIG_OK)
-        HLOGW(RADIO_LOG_TAG, "rig_set_conf(serial_speed) failed: %d", rc);
-    else
-        HLOGI(RADIO_LOG_TAG, "Hamlib serial speed overridden to %d baud",
-              serial_speed);
+    if (hamlib_conf && hamlib_conf[0] &&
+        radio_conf_pairs(hamlib_conf, radio_io_set_conf_cb, radio) < 0)
+        HLOGW(RADIO_LOG_TAG, "hamlib_conf '%s' ignored: use key=value[,key=value...]",
+              hamlib_conf);
+
+    if (!serial)
+        return 0;
+
+    /* Hold RTS and DTR low on the CAT port (issue #294).  Linux raises both
+     * when a serial port opens, and Hamlib leaves them as it finds them unless
+     * told otherwise -- so an IC-7300 whose USB SEND is mapped to RTS or DTR
+     * transmitted for as long as Mercury held the port, with rig_set_ptt never
+     * called.  Not a line the operator set in hamlib_conf, and not one Hamlib
+     * would then refuse to open with: PTT by that line on this same port, or
+     * RTS under hardware handshake (rig_open's -RIG_ECONF checks). */
+    char ptt[128], hs[128], pttpath[128];
+    radio_io_get_conf(radio, "ptt_type", ptt, sizeof(ptt));
+    radio_io_get_conf(radio, "serial_handshake", hs, sizeof(hs));
+    radio_io_get_conf(radio, "ptt_pathname", pttpath, sizeof(pttpath));
+    bool ptt_here = !pttpath[0] || !device_path || !strcmp(pttpath, device_path);
+    static const struct { const char *key, *ptt; bool hw_conflict; } lines[] = {
+        { "rts_state", "RTS", true  },
+        { "dtr_state", "DTR", false },
+    };
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++)
+    {
+        if (radio_conf_sets(hamlib_conf, lines[i].key))
+            continue;
+        if (ptt_here && !strcmp(ptt, lines[i].ptt))
+            continue;
+        if (lines[i].hw_conflict && !strcmp(hs, "Hardware"))
+            continue;
+        rc = rig_set_conf(radio, rig_token_lookup(radio, lines[i].key), "OFF");
+        if (rc != RIG_OK)
+            HLOGW(RADIO_LOG_TAG, "rig_set_conf(%s=OFF) failed: %d", lines[i].key, rc);
+        else
+            defaulted |= 1 << i;
+    }
+    if (defaulted)
+        HLOGI(RADIO_LOG_TAG, "CAT port: RTS and DTR held low unless PTT or hamlib_conf uses them");
+    return defaulted;
 }
 
 static void radio_io_warn_port_mismatch(rig_model_t model,
@@ -174,12 +278,29 @@ static int hamlib_open(const ptt_config_t *config)
         return -1;
     }
 
-    radio_io_apply_hamlib_conf(g_radio, config->hamlib_model,
-                               config->device,
-                               config->hamlib_serial_speed);
+    int defaulted = radio_io_apply_hamlib_conf(g_radio, config->hamlib_model,
+                                               config->device,
+                                               config->hamlib_serial_speed,
+                                               config->hamlib_conf);
     radio_io_warn_port_mismatch(config->hamlib_model, config->device);
 
+    errno = 0;                      /* see hamlib_set */
     int ret = rig_open(g_radio);
+    /* A port without modem-control lines -- a pty from socat or ser2net, a
+     * com0com pair, some Bluetooth serial links -- refuses the ioctl, and
+     * Hamlib then fails the whole open over lines it was only asked to hold
+     * low.  Before holding them low, such ports opened fine: give it back. */
+    if (ret != RIG_OK && defaulted)
+    {
+        HLOGW(RADIO_LOG_TAG, "rig_open failed (%s) holding RTS/DTR low; "
+              "retrying with the lines as the port leaves them", rigerror2(ret));
+        if (defaulted & 1)
+            rig_set_conf(g_radio, rig_token_lookup(g_radio, "rts_state"), "Unset");
+        if (defaulted & 2)
+            rig_set_conf(g_radio, rig_token_lookup(g_radio, "dtr_state"), "Unset");
+        errno = 0;
+        ret = rig_open(g_radio);
+    }
     if (ret != RIG_OK)
     {
         HLOGE(RADIO_LOG_TAG, "rig_open(%s) failed: %s (%d)",
@@ -197,6 +318,7 @@ static int hamlib_open(const ptt_config_t *config)
 
     if (g_radio->caps->rig_model == RIG_MODEL_NETRIGCTL)
     {
+        errno = 0;
         int rc = rig_set_vfo_opt(g_radio, netrigctl_get_vfo_mode(g_radio));
         if (rc != RIG_OK)
             HLOGW(RADIO_LOG_TAG, "Failed to set NetRigCtl VFO option: %d", rc);
@@ -210,10 +332,19 @@ static int hamlib_open(const ptt_config_t *config)
     return 0;
 }
 
+/* A workaround for the older Hamlib the stations run (4.6.2), fixed in later
+ * releases, so not a bug to report: its read_string_generic() (iofunc.c)
+ * sleeps 5 ms after every reply byte while errno == EAGAIN, and never clears
+ * errno, since a successful read leaves it alone.  A thread that reaches
+ * Hamlib with an EAGAIN left from its own non-blocking I/O pays that per
+ * byte -- ~60 ms more key-up for an Icom CI-V echo + ack (seen as 23 -> 134
+ * ms get_level in hermes-radio-daemon).  So errno is cleared before every
+ * Hamlib call that talks to the radio: open, keying, frequency poll, close. */
 static int hamlib_set(bool on)
 {
     if (!g_radio)
         return -1;
+    errno = 0;
     int ret = rig_set_ptt(g_radio, RIG_VFO_CURR,
                           on ? RIG_PTT_ON : RIG_PTT_OFF);
     if (ret != RIG_OK)
@@ -231,7 +362,9 @@ static void hamlib_close(void)
 {
     if (!g_radio)
         return;
+    errno = 0;                      /* see hamlib_set */
     (void)rig_set_ptt(g_radio, RIG_VFO_CURR, RIG_PTT_OFF);
+    errno = 0;                      /* ...which Hamlib's own reads may set */
     rig_close(g_radio);
     rig_cleanup(g_radio);
     g_radio = NULL;
@@ -614,6 +747,13 @@ static bool radio_io_copy_frequency_cache(uint64_t *frequency_hz,
     return true;
 }
 
+void radio_io_report_frequency(uint64_t frequency_hz)
+{
+    atomic_store_explicit(&g_frequency_hz, frequency_hz, memory_order_relaxed);
+    atomic_store_explicit(&g_frequency_read_ms, hermes_uptime_ms(), memory_order_relaxed);
+    atomic_store_explicit(&g_frequency_valid, frequency_hz != 0, memory_order_release);
+}
+
 bool radio_io_get_frequency(bool allow_poll, uint64_t *frequency_hz,
                             uint64_t *age_ms)
 {
@@ -643,15 +783,18 @@ bool radio_io_get_frequency(bool allow_poll, uint64_t *frequency_hz,
         freq_t freq = 0;
         uint64_t started_ms = now;
         g_frequency_attempt_ms = now;
+        errno = 0;                  /* see hamlib_set */
         int ret = rig_get_freq(g_radio, RIG_VFO_CURR, &freq);
         if (ret != RIG_OK)
         {
             vfo_t current_vfo = RIG_VFO_NONE;
+            errno = 0;
             int vfo_ret = rig_get_vfo(g_radio, &current_vfo);
             if (vfo_ret == RIG_OK && current_vfo != RIG_VFO_NONE &&
                 current_vfo != RIG_VFO_CURR)
             {
                 freq = 0;
+                errno = 0;
                 ret = rig_get_freq(g_radio, current_vfo, &freq);
             }
         }

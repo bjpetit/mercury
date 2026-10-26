@@ -257,12 +257,18 @@ struct OFDM *ofdm_create(const struct OFDM_CONFIG *config) {
   ofdm->acq_fft_en = true; /* FFT acquisition search on by default */
 
   ofdm->rs = (1.0f / ofdm->ts);            /* Modulation Symbol Rate */
-  ofdm->m = (int)(ofdm->fs / ofdm->rs);    /* 700D: 144 */
-  ofdm->ncp = (int)(ofdm->tcp * ofdm->fs); /* 700D: 16 */
+  /* Rounded, not truncated: fs/rs and tcp*fs are whole numbers only on
+     paper.  With i386's x87 precision datac14 (ts 0.018, tcp 0.005) came
+     out 143.99... and 39.99..., truncated to m = 143 and ncp = 39 where
+     every other build has 144 and 40 -- an i386 station could not talk to
+     one -- and the assert below, re-truncating the same expression at
+     another precision, aborted. */
+  ofdm->m = (int)roundf(ofdm->fs * ofdm->ts);    /* 700D: 144 */
+  ofdm->ncp = (int)roundf(ofdm->tcp * ofdm->fs); /* 700D: 16 */
   ofdm->inv_m = (1.0f / (float)ofdm->m);
 
   /* basic sanity checks */
-  assert((int)floorf(ofdm->fs / ofdm->rs) == ofdm->m);
+  assert(fabsf(ofdm->fs / ofdm->rs - (float)ofdm->m) < 0.01f);
   assert(!strcmp(ofdm->state_machine, "voice1") ||
          !strcmp(ofdm->state_machine, "data") ||
          !strcmp(ofdm->state_machine, "voice2"));
@@ -2496,6 +2502,35 @@ void ofdm_set_sync(struct OFDM *ofdm, int sync_cmd) {
   packet.
 
 \*---------------------------------------------------------------------------*/
+
+/*
+ * Es/No in dB, decision-directed: noise is the distance from each symbol to
+ * the nearest constellation point, scaled by the symbol's own amplitude
+ * estimate (as qam16_demod() decides it); signal is the received power.
+ * For 16-QAM, where ofdm_esno_est_calc() counts the constellation's own
+ * amplitude levels as noise.  Not for QPSK: its amplitude estimates are not
+ * on the constellation's scale (qpsk_demod() never uses them), and on the ch
+ * reference this read lower than ofdm_esno_est_calc() (DATAC3: 8.5 dB at 22).
+ */
+float ofdm_esno_est_dd(int bps, complex float *rx_sym, float *rx_amp, int nsym) {
+  const complex float *pts = bps == 4 ? qam16 : qpsk;
+  int npts = bps == 4 ? 16 : 4;
+  float sig_var = 0.0f, noise_var = 0.0f;
+  for (int i = 0; i < nsym; i++) {
+    float amp = rx_amp[i] + 1E-12f;
+    complex float z = rx_sym[i] / amp;
+    float best = 1E12f;
+    for (int k = 0; k < npts; k++) {
+      float d = cnormf(z - pts[k]);
+      if (d < best) best = d;
+    }
+    sig_var += cnormf(rx_sym[i]);
+    noise_var += best * amp * amp;
+  }
+  float EsNodB = 10.0f * log10f((1E-12f + sig_var) / (1E-12f + noise_var));
+  assert(isnan(EsNodB) == 0);
+  return EsNodB;
+}
 
 void ofdm_get_demod_stats(struct OFDM *ofdm, struct MODEM_STATS *stats,
                           complex float *rx_syms, int Nsymsperpacket) {

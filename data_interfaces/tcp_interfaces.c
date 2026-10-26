@@ -44,7 +44,6 @@
 #include "ring_buffer_posix.h"
 #include "net.h"
 #include "arq.h"
-#include "chan.h"
 #include "defines_modem.h"
 #include "kiss.h"
 #include "modem.h"
@@ -69,18 +68,31 @@ static _Atomic size_t broadcast_frame_size_cfg = 0;
 static _Atomic uint32_t last_sn_bits = 0;        /* float bits, relaxed */
 static _Atomic uint32_t last_bitrate_sl = 0;
 static _Atomic uint32_t last_bitrate_bps = 0;
-/* Read by the modem/ARQ threads on every host state notification and written
- * by the init/teardown thread.  Atomic for the same reason as its neighbours:
- * a plain pointer here is a data race, and on a weakly-ordered target (armhf,
- * the Pi 3 in issue #200) a notifying thread can observe a stale NULL long
- * after init.  tnc_queue_line() then fails instantly, and the critical path
- * above it burns its whole 50 ms retry budget and logs a DROPPED host state
- * notification -- for every PTT edge, and for DISCONNECTED, which is what
- * leaves a host waiting forever for a session that already ended. */
-static chan_t *_Atomic tnc_tx_chan = NULL;
-static atomic_ulong tnc_tx_drop_count = 0;
+/* The control port's outgoing lines, a byte ring (ring_buffer_posix) the
+ * reactor thread empties on every pass.  A line is never dropped: a full ring
+ * makes the writer wait (write_buffer), and each line goes in whole, under the
+ * ring's lock, so lines never interleave.  It used to be a 256-line channel
+ * that dropped what did not fit -- BUFFER, SN, MONITOR at once, host state
+ * lines after 50 ms -- and a host that missed a BUFFER, a PTT edge or a
+ * DISCONNECTED went out of step.  64 KB is some 3000 lines: full only when
+ * the client stops reading.  Open from init to dispose:
+ * before init a line is refused (the race of issue #200: a notifying thread
+ * that saw the queue not yet there; tnc_queue_line_critical retries it). */
+#define TNC_TXQ_SIZE (64 * 1024)
+static uint8_t tnc_txq_storage[TNC_TXQ_SIZE];
+static cbuf_handle_t tnc_txq = NULL;
+static _Atomic bool tnc_txq_open = false;
+/* A line into the ring; the unit test, which stubs the ring for the
+ * broadcast plane, captures lines here instead. */
+#ifndef TNC_TXQ_PUT
+#define TNC_TXQ_PUT(q, data, len) write_buffer((q), (data), (len))
+#endif
 static atomic_int tnc_last_buffer_sent = -1;
 static atomic_bool bcast_client_done = false;
+/* A broadcast client is attached and its worker drains the RX ring. */
+static atomic_bool bcast_client_present = false;
+/* The host program's tap on every broadcast frame decoded (broadcast_set_rx_tap). */
+static void (*_Atomic bcast_rx_tap)(const uint8_t *frame, size_t len, int mode, float snr);   /* static: starts NULL (clang takes no NULL initializer here) */
 static _Atomic uint8_t bcast_reply_cmd = CMD_DATA;
 
 #if defined(MSG_NOSIGNAL)
@@ -100,13 +112,34 @@ extern cbuf_handle_t data_rx_buffer_broadcast;
  * polled by every worker loop; volatile orders nothing between threads, and
  * declaring the same object differently in different translation units is
  * undefined behaviour on top of that.  Plain assignment and test still work. */
-extern _Atomic bool shutdown_;
+extern _Atomic bool mercury_stop;
 
 extern arq_info arq_conn;
 
 /* TNC control-port pacing — runtime-configurable via [tnc] INI keys. */
 static _Atomic uint64_t tnc_keepalive_interval_ms = 60000;
 static _Atomic uint64_t tnc_buffer_report_interval_ms = 1000;
+/* When the last BUFFER line was queued (monotonic_ms), for the repeat below. */
+static _Atomic uint64_t tnc_last_buffer_ms = 0;
+
+/* In a session, with bytes still to confirm and no BUFFER line for this long,
+ * the count is said again.  A VARA client waits for BUFFER to fall before it
+ * writes more, and gives up when none comes for a minute (Pat: "write:
+ * buffer timeout").  Mercury said
+ * BUFFER only when the count changed, and the carousel confirms a block's
+ * bytes only once the whole block is through -- about 60 s of airtime, longer
+ * on a lossy link: a 53 KB Winlink upload died at 1463 bytes after 93 s with
+ * no BUFFER (#397, K7EK-10 at about 0 dB).  Counted from the last BUFFER of
+ * any kind (tnc_send_buffer), so where they come more often nothing changes. */
+#define TNC_BUFFER_REPEAT_MS 50000
+
+bool tnc_buffer_report_due(int buffered, int last_reported, bool connected,
+                           uint64_t now_ms, uint64_t last_sent_ms)
+{
+    if (buffered != last_reported)
+        return true;
+    return connected && buffered > 0 && now_ms - last_sent_ms >= TNC_BUFFER_REPEAT_MS;
+}
 
 void tnc_set_intervals(int keepalive_s, int buffer_report_ms)
 {
@@ -124,7 +157,7 @@ static ssize_t send_all(int socket_fd, const uint8_t *buffer, size_t len)
 {
     size_t total_sent = 0;
 
-    while (total_sent < len && !shutdown_ && !bcast_client_done)
+    while (total_sent < len && !mercury_stop && !bcast_client_done)
     {
         ssize_t sent = send(socket_fd, (const char *)buffer + total_sent, len - total_sent, HERMES_SEND_FLAGS);
         if (sent < 0)
@@ -147,61 +180,24 @@ static ssize_t send_all(int socket_fd, const uint8_t *buffer, size_t len)
     return total_sent == len ? (ssize_t)total_sent : -1;
 }
 
-typedef struct
-{
-    size_t len;
-    uint8_t data[128];
-} tnc_tx_msg_t;
-
 static int tnc_queue_line(const char *line)
 {
-    chan_t *send_chans[1];
-    void *send_msgs[1];
-    tnc_tx_msg_t *msg;
-    size_t len;
-    int rc;
-
-    if (!line || !tnc_tx_chan)
+    if (!line || !atomic_load_explicit(&tnc_txq_open, memory_order_acquire))
         return -1;
-
-    len = strlen(line);
-    if (len == 0 || len >= sizeof(((tnc_tx_msg_t *)0)->data))
+    size_t len = strlen(line);
+    if (len == 0 || len > TNC_TXQ_SIZE)
         return -1;
-
-    msg = (tnc_tx_msg_t *)calloc(1, sizeof(*msg));
-    if (!msg)
-        return -1;
-
-    msg->len = len;
-    memcpy(msg->data, line, len);
-    send_chans[0] = tnc_tx_chan;
-    send_msgs[0] = msg;
-    rc = chan_select(NULL, 0, NULL, send_chans, 1, send_msgs);
-    if (rc != 0)
-    {
-        free(msg);
-        atomic_fetch_add_explicit(&tnc_tx_drop_count, 1, memory_order_relaxed);
-        return -1;
-    }
-
-    return 0;
+    return TNC_TXQ_PUT(tnc_txq, (uint8_t *)line, len) == 0 ? 0 : -1;   /* waits while the ring is full */
 }
 
 /* Queue a line that the HOST NEEDS FOR CORRECTNESS, not just for display.
  *
- * tnc_queue_line() is deliberately lossy: it drops rather than block a modem
- * thread when the channel backs up.  That is right for telemetry (BUFFER, SN,
- * BITRATE arrive continuously — a lost one is replaced a moment later), and
- * wrong for state changes.  A host driving a transmitter interlock or a
- * frequency scanner (BPQ32 INTERLOCK, VARA-style scanning) decides whether the
- * radio is busy from PENDING / PTT ON / PTT OFF; a dropped PTT ON leaves it
- * believing we are receiving while we are keyed, and it will hand the antenna
- * to another port on top of us.
- *
- * So retry briefly before giving up, and if it still fails say so loudly
- * instead of incrementing a counter nobody reads.  The bound is small: a full
- * channel means the consumer is already stalled, and delaying a modem thread
- * further helps nobody. */
+ * tnc_queue_line() refuses a line only before the queue opens.  A host driving a transmitter interlock or a frequency scanner
+ * (BPQ32 INTERLOCK, VARA-style scanning) decides whether the radio is busy
+ * from PENDING / PTT ON / PTT OFF; a lost PTT ON leaves it believing we are
+ * receiving while we are keyed, and it will hand the antenna to another port
+ * on top of us.  So a state line retries briefly across that start-up race
+ * (issue #200), and if it still fails says so loudly. */
 #define TNC_CRITICAL_RETRIES   10
 #define TNC_CRITICAL_SLEEP_US  5000   /* 10 x 5 ms = 50 ms worst case */
 
@@ -227,8 +223,8 @@ static int tnc_queue_line_critical(const char *line)
         while (len > 0 && (clean[len - 1] == '\r' || clean[len - 1] == '\n'))
             clean[--len] = '\0';
     }
-    HLOGE("tcp-ctl", "DROPPED host state notification '%s' — the TNC channel "
-          "stayed full for %d ms; a host relying on this for interlock or "
+    HLOGE("tcp-ctl", "DROPPED host state notification '%s' — the TNC queue "
+          "was not open for %d ms; a host relying on this for interlock or "
           "scanning is now out of sync",
           clean, (TNC_CRITICAL_RETRIES * TNC_CRITICAL_SLEEP_US) / 1000);
     return -1;
@@ -395,6 +391,42 @@ static void execute_control_command(char *buffer)
         return;
     }
 
+    /* Match "MONITOR" exactly, or "MONITOR <arg>" -- not any command whose
+     * name merely starts with it ("MONITORING" must not be caught here). */
+    if (!strncmp(buffer, "MONITOR", 7) && (buffer[7] == '\0' || buffer[7] == ' '))
+    {
+        /* VARA-style passive monitor: decode every mode and report each frame.
+         * MONITOR ON / MONITOR OFF toggle it; MONITOR alone reports the state.
+         * The mode is read-only with respect to the link -- the monitor
+         * decoders never feed the ARQ FSM, so nothing is ACKed or keyed. */
+        char arg[16] = {0};
+        if (sscanf(buffer + 7, " %15s", arg) == 1)
+        {
+            /* Case-insensitive whole-word match, not the second letter. */
+            if (!strcasecmp(arg, "ON"))
+            {
+                modem_set_monitor_enabled(true);
+                tcp_write(CTL_TCP_PORT, (uint8_t *)"OK\r", 3);
+            }
+            else if (!strcasecmp(arg, "OFF"))
+            {
+                modem_set_monitor_enabled(false);
+                tcp_write(CTL_TCP_PORT, (uint8_t *)"OK\r", 3);
+            }
+            else
+            {
+                tcp_write(CTL_TCP_PORT, (uint8_t *)"WRONG\r", 6);
+            }
+        }
+        else
+        {
+            bool on = modem_get_monitor_enabled();
+            tcp_write(CTL_TCP_PORT, (uint8_t *)(on ? "MONITOR ON\r" : "MONITOR OFF\r"),
+                      on ? 11 : 12);
+        }
+        return;
+    }
+
     if (!strncmp(buffer, "PUBLIC", strlen("PUBLIC")))
     {
         memset(&cmd, 0, sizeof(cmd));
@@ -470,10 +502,10 @@ static void execute_control_command(char *buffer)
     /* MODE <index>  -- set the idle ("listen") payload mode, same index space
      * as -m (use -l to list).  MODE alone reports the current one.
      *
-     * Only accepted while the ARQ link is idle: during a session the ARQ mode
-     * ladder owns the payload mode and would overwrite this within one RX-loop
+     * Only accepted while the ARQ link is idle: during a session the carousel
+     * owns the payload mode and would overwrite this within one RX-loop
      * iteration.  Note this does NOT give a later ARQ connection a head start
-     * -- every session starts at DATAC15 and climbs via OLLA regardless. */
+     * -- every session's start rung comes from the connect. */
     if (!strncmp(buffer, "MODE", strlen("MODE")))
     {
         int idx = -1;
@@ -715,6 +747,10 @@ static void close_ctl_client(int *ctl_client_fd, int *data_client_fd, bool notif
     cli_ctl_sockfd = -1;
     net_set_status(CTL_TCP_PORT, NET_LISTENING);
     atomic_store_explicit(&tnc_last_buffer_sent, -1, memory_order_relaxed);
+    /* The monitor runs nine extra decoders; a host that crashed or exited
+     * must not leave them spinning until the modem restarts.  Clear it on the
+     * same disconnect that tears down the rest of the host's state. */
+    modem_set_monitor_enabled(false);
     HLOGI("tcp-ctl", "Control client disconnected");
 
     if (notify_arq)
@@ -728,47 +764,43 @@ static void close_ctl_client(int *ctl_client_fd, int *data_client_fd, bool notif
     close_data_client(data_client_fd);
 }
 
+/* The queued lines to the control client, never dropping a byte: what the
+ * socket does not take now (it is full) is kept, and goes first on the next
+ * pass; the reactor never waits on it.  With no client connected there is no
+ * one to tell, and the lines go, as they always did. */
+static uint8_t tnc_out[TNC_TXQ_SIZE];
+static size_t tnc_out_off = 0, tnc_out_len = 0;
+
 static void drain_tnc_queue_to_ctl(void)
 {
-    chan_t *recv_chans[1];
-    void *raw = NULL;
-
-    if (!tnc_tx_chan)
+    if (!tnc_txq)
         return;
-
-    recv_chans[0] = tnc_tx_chan;
-    while (chan_select(recv_chans, 1, &raw, NULL, 0, NULL) == 0)
+    for (;;)
     {
-        tnc_tx_msg_t *msg = (tnc_tx_msg_t *)raw;
-        if (msg)
+        if (tnc_out_off == tnc_out_len)
         {
-            ssize_t sent = tcp_write(CTL_TCP_PORT, msg->data, msg->len);
-            if (sent < (ssize_t)msg->len)
-                atomic_fetch_add_explicit(&tnc_tx_drop_count, 1, memory_order_relaxed);
-            free(msg);
+            size_t n = size_buffer(tnc_txq);
+            tnc_out_off = tnc_out_len = 0;
+            if (n == 0 || read_buffer(tnc_txq, tnc_out, n) != 0)
+                return;
+            tnc_out_len = n;
         }
-        raw = NULL;
+        ssize_t sent = tcp_send_some(CTL_TCP_PORT, tnc_out + tnc_out_off, tnc_out_len - tnc_out_off);
+        if (sent == 0)
+            return;                                   /* full: the rest next pass */
+        if (sent < 0)
+            tnc_out_off = tnc_out_len;                /* no client, or it is gone */
+        else
+            tnc_out_off += (size_t)sent;
     }
 }
 
 static void dispose_tnc_tx_queue(void)
 {
-    chan_t *recv_chans[1];
-    void *raw = NULL;
-
-    if (!tnc_tx_chan)
-        return;
-
-    chan_close(tnc_tx_chan);
-    recv_chans[0] = tnc_tx_chan;
-    while (chan_select(recv_chans, 1, &raw, NULL, 0, NULL) == 0)
-    {
-        free(raw);
-        raw = NULL;
-    }
-    chan_dispose(tnc_tx_chan);
-    tnc_tx_chan = NULL;
-    atomic_store_explicit(&tnc_tx_drop_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&tnc_txq_open, false, memory_order_release);
+    if (tnc_txq)
+        clear_buffer(tnc_txq);
+    tnc_out_off = tnc_out_len = 0;
     atomic_store_explicit(&tnc_last_buffer_sent, -1, memory_order_relaxed);
 }
 
@@ -791,7 +823,7 @@ void *arq_reactor_thread(void *port)
     if (ctl_listener < 0)
     {
         HLOGE("tcp-ctl", "Could not open TCP port %d", tcp_base_port);
-        shutdown_ = true;
+        mercury_stop = true;
         return NULL;
     }
 
@@ -801,11 +833,11 @@ void *arq_reactor_thread(void *port)
         HLOGE("tcp-data", "Could not open TCP port %d", tcp_base_port + 1);
         SOCK_CLOSE(ctl_listener);
         net_set_status(CTL_TCP_PORT, NET_NONE);
-        shutdown_ = true;
+        mercury_stop = true;
         return NULL;
     }
 
-    while (!shutdown_)
+    while (!mercury_stop)
     {
         struct pollfd pfds[4];
         int nfds = 0;
@@ -898,29 +930,11 @@ void *arq_reactor_thread(void *port)
             }
         }
 
-        if (ctl_client >= 0)
-        {
-            short events = pfds[2].revents;
-            if (events & (POLLERR | POLLHUP | POLLNVAL))
-            {
-                close_ctl_client(&ctl_client, &data_client, true);
-            }
-            else if (events & POLLIN)
-            {
-                ssize_t n = recv(ctl_client, (char *)rx_buf, sizeof(rx_buf), 0);
-                if (n > 0)
-                {
-                    HLOGD("tcp-ctl", "recv %zd bytes from control client", n);
-                    process_control_bytes(ctl_line, &ctl_len, rx_buf, n);
-                }
-                else if (n == 0 || (n < 0 && sock_errno() != SOCK_EAGAIN && sock_errno() != SOCK_EWOULDBLOCK && sock_errno() != SOCK_EINTR))
-                {
-                    HLOGW("tcp-ctl", "Control recv returned %zd (err=%d), closing", n, sock_errno());
-                    close_ctl_client(&ctl_client, &data_client, true);
-                }
-            }
-        }
-
+        /* The data socket before the control socket: an application writes
+         * its last bytes and then DISCONNECT, and a pass that finds both must
+         * queue the bytes first, or the FSM ends a session it thinks drained
+         * and drops them.  (And its pfds index is as poll() saw it: the
+         * control block may close ctl_client.) */
         if (data_client >= 0)
         {
             short events = pfds[(ctl_client >= 0) ? 3 : 2].revents;
@@ -950,14 +964,33 @@ void *arq_reactor_thread(void *port)
 
         if (ctl_client >= 0)
         {
+            short events = pfds[2].revents;
+            if (events & (POLLERR | POLLHUP | POLLNVAL))
+            {
+                close_ctl_client(&ctl_client, &data_client, true);
+            }
+            else if (events & POLLIN)
+            {
+                ssize_t n = recv(ctl_client, (char *)rx_buf, sizeof(rx_buf), 0);
+                if (n > 0)
+                {
+                    HLOGD("tcp-ctl", "recv %zd bytes from control client", n);
+                    process_control_bytes(ctl_line, &ctl_len, rx_buf, n);
+                }
+                else if (n == 0 || (n < 0 && sock_errno() != SOCK_EAGAIN && sock_errno() != SOCK_EWOULDBLOCK && sock_errno() != SOCK_EINTR))
+                {
+                    HLOGW("tcp-ctl", "Control recv returned %zd (err=%d), closing", n, sock_errno());
+                    close_ctl_client(&ctl_client, &data_client, true);
+                }
+            }
+        }
+
+        if (ctl_client >= 0)
+        {
             if (net_get_status(CTL_TCP_PORT) != NET_CONNECTED)
                 close_ctl_client(&ctl_client, &data_client, true);
             else
             {
-                unsigned long dropped =
-                    atomic_exchange_explicit(&tnc_tx_drop_count, 0, memory_order_relaxed);
-                if (dropped > 0)
-                    HLOGW("tcp-ctl", "Dropped %lu queued control messages", dropped);
                 if (now_ms >= next_keepalive_ms)
                 {
                     char imalive[] = "IAMALIVE\r";
@@ -967,8 +1000,14 @@ void *arq_reactor_thread(void *port)
                 if (now_ms >= next_buffer_report_ms)
                 {
                     int buffered = arq_buffered_bytes_snapshot();
-                    if (buffered != last_buffer_report)
+                    uint64_t said = atomic_load_explicit(&tnc_last_buffer_ms, memory_order_relaxed);
+                    if (tnc_buffer_report_due(buffered, last_buffer_report, arq_is_link_connected(),
+                                              now_ms, said))
                     {
+                        /* the same count again: past tnc_send_buffer's
+                         * "unchanged" filter */
+                        if (buffered == last_buffer_report)
+                            atomic_store_explicit(&tnc_last_buffer_sent, -1, memory_order_relaxed);
                         tnc_send_buffer((uint32_t)buffered);
                         last_buffer_report = buffered;
                     }
@@ -1068,6 +1107,9 @@ void *server_worker_thread_ctl(void *port)
  *
  * Returns true if the frame was queued, false if it was discarded.
  */
+static bool bcast_frame_and_queue(uint8_t *decoded_frame, int frame_len,
+                                  uint8_t kiss_cmd, size_t frame_size);
+
 static bool bcast_process_decoded_frame(uint8_t *decoded_frame, int frame_len,
                                          uint8_t kiss_cmd, size_t frame_size)
 {
@@ -1076,7 +1118,38 @@ static bool bcast_process_decoded_frame(uint8_t *decoded_frame, int frame_len,
         (kiss_cmd == CMD_AX25 || kiss_cmd == CMD_AX25CALLSIGN)
             ? CMD_AX25CALLSIGN : CMD_DATA,
         memory_order_relaxed);
+    return bcast_frame_and_queue(decoded_frame, frame_len, kiss_cmd, frame_size);
+}
 
+/* A message from the host program (mercury_host_chat_send, plane bcast): a
+ * CMD_DATA message as a client's would be, but leaving the client's reply
+ * framing alone, and refused -- not truncated -- when it does not fit one
+ * frame.  0; -1 with no broadcast frame size yet; -2 too long. */
+int broadcast_send_message(const uint8_t *msg, size_t len)
+{
+    uint8_t frame[MAX_PAYLOAD + 8];
+    size_t frame_size = atomic_load(&broadcast_frame_size_cfg);
+
+    if (frame_size == 0 || frame_size > MAX_PAYLOAD)
+        return -1;
+    if (!msg || len == 0 || len > frame_size - HEADER_SIZE - BCAST_LEN_SIZE)
+        return -2;
+    memcpy(frame, msg, len);
+    return bcast_frame_and_queue(frame, (int)len, CMD_DATA, frame_size) ? 0 : -1;
+}
+
+size_t broadcast_message_max(void)
+{
+    size_t frame_size = atomic_load(&broadcast_frame_size_cfg);
+    return frame_size > HEADER_SIZE + BCAST_LEN_SIZE ? frame_size - HEADER_SIZE - BCAST_LEN_SIZE : 0;
+}
+
+/* Frame a client's (or the host's) payload for the air and queue it: a raw
+ * modem frame as it is, a message behind Mercury's header and length.
+ * decoded_frame must have room for frame_size bytes. */
+static bool bcast_frame_and_queue(uint8_t *decoded_frame, int frame_len,
+                                  uint8_t kiss_cmd, size_t frame_size)
+{
     /* CMD_DATA is used by two very different clients:
      *   - hermes-broadcast: a modem frame with a Mercury broadcast header
      *     already in place (PACKET_TYPE_BROADCAST_CONTROL/_DATA) → pass raw.
@@ -1275,6 +1348,51 @@ static void bcast_store_peer(const uint8_t *payload, int len, char *peer, size_t
     peer[0] = '\0';
 }
 
+void broadcast_set_rx_tap(void (*tap)(const uint8_t *frame, size_t len, int mode, float snr))
+{
+    atomic_store(&bcast_rx_tap, tap);
+}
+
+/* Every broadcast frame the modem decodes, at the listen mode's size.
+ *
+ * Received chat is stored here, once, whoever is attached: it used to be
+ * stored by the TCP client's worker only, so a station with no broadcast
+ * client (an embedded host, or nobody at all) kept none of what it heard.
+ * Raw hermes-broadcast/AX.25 frames are filtered out by the store's
+ * printable-text check; the modem's zero padding is trimmed so trailing NULs
+ * don't poison the next line.
+ *
+ * The host's tap sees every frame.  The TCP client gets it only while one is
+ * attached: the RX ring is drained by that client's worker alone, and with
+ * none, a full ring made the modem's RX thread wait for good. */
+void broadcast_rx_frame(const uint8_t *frame, size_t len, int mode, float snr)
+{
+    uint8_t copy[MAX_PAYLOAD + 8];
+    if (!frame || len == 0 || len > MAX_PAYLOAD)
+        return;
+
+    memcpy(copy, frame, len);
+    uint8_t *payload_start;
+    int payload_len;
+    (void)bcast_get_tx_payload(copy, len, &payload_start, &payload_len);
+    if (payload_len > 0)
+    {
+        int text_len = payload_len;
+        while (text_len > 0 && payload_start[text_len - 1] == '\0')
+            text_len--;
+        char peer[CALLSIGN_MAX_SIZE];
+        bcast_store_peer(payload_start, text_len, peer, sizeof(peer));
+        msg_store_feed(MSG_PLANE_BCAST, MSG_DIR_RX, peer, payload_start, (size_t)text_len);
+    }
+
+    void (*tap)(const uint8_t *, size_t, int, float) = atomic_load(&bcast_rx_tap);
+    if (tap)
+        tap(frame, len, mode, snr);
+
+    if (atomic_load(&bcast_client_present))
+        write_buffer(data_rx_buffer_broadcast, (uint8_t *)frame, len);
+}
+
 void *send_thread(void *client_socket_ptr)
 {
     int client_socket = *((int *)client_socket_ptr);
@@ -1302,7 +1420,7 @@ void *send_thread(void *client_socket_ptr)
         return NULL;
     }
 
-    while (!shutdown_ && !bcast_client_done)
+    while (!mercury_stop && !bcast_client_done)
     {
         /* Re-read: a MODE command can change the broadcast framing while this
          * client stays connected. */
@@ -1335,24 +1453,14 @@ void *send_thread(void *client_socket_ptr)
         if (payload_len <= 0)
             continue;
 
-        /* Persist received broadcast chat; raw hermes-broadcast/AX.25 frames
-         * are filtered out by the printable-text check inside the store.
-         * Trim the modem's zero padding (legacy/hermes-broadcast frames carry
-         * no length prefix) so trailing NUL bytes don't accumulate in the
-         * line buffer and poison the next message. */
-        int text_len = payload_len;
-        while (text_len > 0 && payload_start[text_len - 1] == '\0')
-            text_len--;
-        char peer[CALLSIGN_MAX_SIZE];
-        bcast_store_peer(payload_start, text_len, peer, sizeof(peer));
-        msg_store_feed(MSG_PLANE_BCAST, MSG_DIR_RX, peer, payload_start, (size_t)text_len);
-
+        /* (received chat is stored where the frame is decoded:
+         * broadcast_rx_frame) */
         int kiss_len = kiss_write_frame(payload_start, payload_len, reply_cmd, kiss_buffer);
         HLOGI("tcp-bcast", "Sending KISS frame to client: kiss_cmd=0x%02X payload=%d kiss_len=%d",
               reply_cmd, payload_len, kiss_len);
         if (send_all(client_socket, kiss_buffer, (size_t)kiss_len) < 0)
         {
-            if (!shutdown_ && !bcast_client_done)
+            if (!mercury_stop && !bcast_client_done)
                 HLOGW("tcp-bcast", "Error sending KISS broadcast frame (err=%d)",
                       sock_errno());
             break;
@@ -1388,7 +1496,7 @@ void *recv_thread(void *client_socket_ptr)
 
     HLOGI("tcp-bcast", "Receive thread started (expected frame_size=%zu)", frame_size);
 
-    while (!shutdown_ && !bcast_client_done)
+    while (!mercury_stop && !bcast_client_done)
     {
         ssize_t received = recv(client_socket, (char *)buffer, DATA_TX_BUFFER_SIZE, 0);
         if (received > 0)
@@ -1483,11 +1591,11 @@ void *tcp_server_thread(void *port_ptr)
 
     HLOGI("tcp-bcast", "Waiting for a client to connect...");
 
-    while (!shutdown_)
+    while (!mercury_stop)
     {
         struct pollfd listener = { .fd = tcp_socket, .events = POLLIN };
         int ready = poll(&listener, 1, 100);
-        if (shutdown_)
+        if (mercury_stop)
             break;
         if (ready == 0 || (ready < 0 && sock_errno() == SOCK_EINTR))
             continue;
@@ -1501,12 +1609,12 @@ void *tcp_server_thread(void *port_ptr)
             if (err == SOCK_EINTR || err == SOCK_EAGAIN || err == SOCK_EWOULDBLOCK)
                 continue;
             HLOGE("tcp-bcast", "Failed to accept client connection: %s", strerror(errno));
-            if (shutdown_)
+            if (mercury_stop)
                 break; // Exit if shutdown flag is set
             continue; // Retry accepting a connection
         }
 
-        if (shutdown_ || set_nonblocking(client_socket) < 0)
+        if (mercury_stop || set_nonblocking(client_socket) < 0)
         {
             SOCK_CLOSE(client_socket);
             continue;
@@ -1518,6 +1626,7 @@ void *tcp_server_thread(void *port_ptr)
 
         bcast_client_done = false;
         atomic_store_explicit(&bcast_reply_cmd, CMD_DATA, memory_order_relaxed);
+        atomic_store(&bcast_client_present, true);
 
         /* New client, clean slate: drop any partial broadcast line left in the
          * store's feed buffer from the previous client. */
@@ -1544,11 +1653,11 @@ void *tcp_server_thread(void *port_ptr)
          * hangup/error, shut it down so recv() unblocks.  shutdown() keeps the
          * descriptor owned by this thread until the join, avoiding the
          * cross-thread close race. */
-        while (!shutdown_)
+        while (!mercury_stop)
         {
             struct pollfd cfd = { .fd = client_socket, .events = POLLIN | POLLERR | POLLHUP };
             int r = poll(&cfd, 1, 100);
-            if (shutdown_)
+            if (mercury_stop)
                 break;
             if (r < 0 && sock_errno() == SOCK_EINTR)
                 continue;
@@ -1570,6 +1679,7 @@ void *tcp_server_thread(void *port_ptr)
         SOCK_SHUTDOWN(client_socket);
         pthread_join(recv_tid, NULL);
         bcast_client_done = true;
+        atomic_store(&bcast_client_present, false);
         if (send_started)
             pthread_join(send_tid, NULL);
         clear_buffer(data_rx_buffer_broadcast);
@@ -1681,7 +1791,10 @@ void tnc_send_buffer(uint32_t bytes)
 
     snprintf(buffer, sizeof(buffer), "BUFFER %u\r", bytes);
     if (tnc_queue_line(buffer) == 0)
+    {
         atomic_store_explicit(&tnc_last_buffer_sent, (int)bytes, memory_order_relaxed);
+        atomic_store_explicit(&tnc_last_buffer_ms, monotonic_ms(), memory_order_relaxed);
+    }
 }
 
 /* TNC notification callbacks registered into the ARQ layer.  Decouples ARQ
@@ -1727,6 +1840,20 @@ void tnc_send_bitrate(uint32_t speed_level, uint32_t bps)
     (void)tnc_queue_line(buffer);
 }
 
+void tnc_send_monitor(const char *mode_name, const char *kind,
+                      const char *detail, float snr_db)
+{
+    char buffer[128];
+
+    if (!mode_name) mode_name = "UNKNOWN";
+    if (!kind)      kind = "FRAME";
+    if (!detail)    detail = "";
+
+    snprintf(buffer, sizeof(buffer), "MONITOR %s %s %s SNR=%.1f\r",
+             mode_name, kind, detail, (double)snr_db);
+    (void)tnc_queue_line(buffer);
+}
+
 float tnc_get_last_snr(void)
 {
     uint32_t bits = atomic_load_explicit(&last_sn_bits, memory_order_relaxed);
@@ -1750,6 +1877,25 @@ size_t interfaces_get_broadcast_frame_size(void)
     return atomic_load(&broadcast_frame_size_cfg);
 }
 
+/* A listener is up once it is LISTENING -- or already CONNECTED: the HERMES
+ * stations' uucpd connects the instant the port opens, and on a Pi it got in
+ * (and sent MYCALL, LISTEN ON, ...) 18 ms into startup, before this thread
+ * looked.  Waiting for exactly LISTENING then timed out on a healthy port
+ * ("ARQ listeners failed to start (ctl=3 data=3)"), init failed, and the
+ * station sat deaf until the next restart. */
+static bool port_up(int status) { return status == NET_LISTENING || status == NET_CONNECTED; }
+
+static int wait_port_up(int port_type, int timeout_ms)
+{
+    for (int waited = 0; ; waited += 10)
+    {
+        int st = net_get_status(port_type);
+        if (port_up(st) || waited >= timeout_ms)
+            return st;
+        hermes_usleep(10000);
+    }
+}
+
 int interfaces_init(int arq_tcp_base_port, int broadcast_tcp_port, size_t broadcast_frame_size)
 {
     arq_set_tnc_callbacks(&g_arq_tnc_cbs);
@@ -1761,15 +1907,9 @@ int interfaces_init(int arq_tcp_base_port, int broadcast_tcp_port, size_t broadc
     /*************** ARQ TCP ports *******************/
     net_set_status(CTL_TCP_PORT, NET_NONE);
     net_set_status(DATA_TCP_PORT, NET_NONE);
-    if (!tnc_tx_chan)
-    {
-        tnc_tx_chan = chan_init(256);
-        if (!tnc_tx_chan)
-        {
-            HLOGE("tcp-ctl", "Failed to init control TX queue");
-            return EXIT_FAILURE;
-        }
-    }
+    if (!tnc_txq)
+        tnc_txq = circular_buf_init(tnc_txq_storage, TNC_TXQ_SIZE);
+    atomic_store_explicit(&tnc_txq_open, true, memory_order_release);
     atomic_store_explicit(&tnc_last_buffer_sent, -1, memory_order_relaxed);
 
     if (pthread_create(&tid[0], NULL, arq_reactor_thread, (void *)&arq_tcp_base_port_cfg) != 0)
@@ -1783,17 +1923,17 @@ int interfaces_init(int arq_tcp_base_port, int broadcast_tcp_port, size_t broadc
     /* The reactor opens its two listeners asynchronously.  Wait for both to
      * reach LISTENING so a bind failure (bad base port, port already in use,
      * privileged port) is reported here as an init failure, not as a
-     * background shutdown_ that tears the process down *after*
+     * background mercury_stop that tears the process down *after*
      * mercury_engine_init() has already returned success — the confusing
      * "Mercury engine initialised" immediately followed by "Shutting down"
      * and an alarm-killed shutdown. */
-    int ctl_status  = net_wait_for_status(CTL_TCP_PORT, NET_LISTENING, 3000);
-    int data_status = net_wait_for_status(DATA_TCP_PORT, NET_LISTENING, 3000);
-    if (ctl_status != NET_LISTENING || data_status != NET_LISTENING)
+    int ctl_status  = wait_port_up(CTL_TCP_PORT, 3000);
+    int data_status = wait_port_up(DATA_TCP_PORT, 3000);
+    if (!port_up(ctl_status) || !port_up(data_status))
     {
         HLOGE("tcp", "ARQ listeners failed to start (ctl=%d data=%d)",
               ctl_status, data_status);
-        shutdown_ = true;
+        mercury_stop = true;
         pthread_join(tid[0], NULL);
         tid_started[0] = false;
         dispose_tnc_tx_queue();
@@ -1806,7 +1946,7 @@ int interfaces_init(int arq_tcp_base_port, int broadcast_tcp_port, size_t broadc
     if (pthread_create(&tid[6], NULL, tcp_server_thread, (void *)&broadcast_tcp_port_cfg) != 0)
     {
         HLOGE("tcp", "Failed to start broadcast TCP thread");
-        shutdown_ = true;
+        mercury_stop = true;
         if (tid_started[0])
         {
             pthread_join(tid[0], NULL);

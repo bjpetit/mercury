@@ -38,6 +38,9 @@
 static int test_server_join(pthread_t thread, void **result);
 #define pthread_join test_server_join
 /* include source to get access to static functions */
+/* The control-line queue: captured here, not put in a ring (see below). */
+static int capture_queued_line(const uint8_t *line, size_t len);
+#define TNC_TXQ_PUT(q, data, len) capture_queued_line((data), (len))
 #include "../../data_interfaces/tcp_interfaces.c"
 #undef pthread_join
 
@@ -89,7 +92,6 @@ int arq_reported_bandwidth_hz(void)
     return mock_bandwidth_hz;
 }
 
-bool arq_bandwidth_allows_mode(int mode) { (void)mode; return true; }
 bool arq_is_link_connected(void) { return false; }
 static atomic_int discard_stale_rx_calls;
 void arq_discard_stale_rx(void) { discard_stale_rx_calls++; }
@@ -107,10 +109,18 @@ void arq_conn_get_calls(char *my_call, char *src_addr, char *dst_addr, size_t bu
 
 /* ---- message_store stubs ---- */
 
+static char last_feed_plane[8], last_feed_dir[4], last_feed_text[256];
+static int  feed_count = 0;
 void msg_store_feed(const char *plane, const char *dir, const char *peer,
                     const uint8_t *data, size_t len)
 {
-    (void)plane; (void)dir; (void)peer; (void)data; (void)len;
+    (void)peer;
+    snprintf(last_feed_plane, sizeof(last_feed_plane), "%s", plane);
+    snprintf(last_feed_dir, sizeof(last_feed_dir), "%s", dir);
+    size_t n = len < sizeof(last_feed_text) - 1 ? len : sizeof(last_feed_text) - 1;
+    memcpy(last_feed_text, data, n);
+    last_feed_text[n] = '\0';
+    feed_count++;
 }
 
 void msg_store_reset(const char *plane, const char *dir)
@@ -148,6 +158,11 @@ ssize_t tcp_write_all(int port_type, uint8_t *buffer, size_t tx_size)
 
 void net_set_status(int pt, int st) { (void)pt; (void)st; }
 int net_get_status(int pt) { (void)pt; return NET_CONNECTED; }
+ssize_t tcp_send_some(int port_type, const uint8_t *buffer, size_t len)
+{
+    (void)port_type; (void)buffer;
+    return (ssize_t)len;
+}
 int net_wait_for_status(int p, int s, int t) { (void)p; (void)s; (void)t; return 0; }
 int net_wait_while_status(int p, int s, int t) { (void)p; (void)s; (void)t; return 0; }
 int listen4connection(int p) { (void)p; return 0; }
@@ -194,6 +209,18 @@ int modem_set_listen_mode(int mode)
 }
 int    modem_get_listen_mode(void)          { return mock_listen_mode_cur; }
 size_t modem_get_broadcast_frame_size(void) { return 14; }
+
+/* ---- modem monitor-mode stubs ---- */
+
+static bool mock_monitor_enabled = false;
+static int  mock_monitor_set_calls = 0;
+
+void modem_set_monitor_enabled(bool enabled)
+{
+    mock_monitor_enabled = enabled;
+    mock_monitor_set_calls++;
+}
+bool modem_get_monitor_enabled(void) { return mock_monitor_enabled; }
 
 /* Use the actual ring implementation for the shutdown race; retain command
  * test stubs under their usual names. No audio/modem hardware is linked. */
@@ -257,10 +284,9 @@ void kiss_reset_state(void) { }
 static uint8_t mock_kiss_last_command_val = CMD_DATA;
 uint8_t kiss_last_command(void) { return mock_kiss_last_command_val; }
 
-/* ---- chan stubs ---- */
+/* ---- control-line capture (TNC_TXQ_PUT) ---- */
 
 static char last_queued_line[256];
-static int chan_select_call_count = 0;
 /* How many tcp_write() calls had already happened when a line was queued.
  * Lets a test pin the ORDER of a direct write against a queued notification. */
 static int queued_after_tcp_writes = -1;
@@ -269,54 +295,22 @@ static int queued_after_tcp_writes = -1;
 #define MAX_QUEUED_LINES 8
 static char queued_lines[MAX_QUEUED_LINES][256];
 static int  queued_line_count = 0;
+static int  queued_total = 0;            /* every line queued, never dropped */
 
-chan_t *chan_init(size_t capacity)
+static int capture_queued_line(const uint8_t *data, size_t len)
 {
-    (void)capacity;
-    static chan_t dummy;
-    return &dummy;
-}
-
-void chan_dispose(chan_t *chan) { (void)chan; }
-int chan_close(chan_t *chan) { (void)chan; return 0; }
-
-int chan_select(chan_t *recv_chans[], int recv_count, void **recv_out,
-               chan_t *send_chans[], int send_count, void *send_msgs[])
-{
-    (void)recv_chans; (void)recv_count; (void)recv_out;
-    (void)send_chans;
-
-    chan_select_call_count++;
-
-    /* Capture the tnc_tx_msg_t data for status emitter tests.
-     * tcp_interfaces.c defines tnc_tx_msg_t locally, but since we'll
-     * #include it, the type will be visible at this point only AFTER
-     * the include. For now, just capture raw bytes. */
-    if (send_count > 0 && send_msgs && send_msgs[0]) {
-        /* tnc_tx_msg_t layout: { size_t len; uint8_t data[128]; } */
-        size_t len;
-        memcpy(&len, send_msgs[0], sizeof(size_t));
-        uint8_t *data_ptr = (uint8_t *)send_msgs[0] + sizeof(size_t);
-        memset(last_queued_line, 0, sizeof(last_queued_line));
-        if (len < sizeof(last_queued_line))
-            memcpy(last_queued_line, data_ptr, len);
-        queued_after_tcp_writes = tcp_write_call_count;
-        if (queued_line_count < MAX_QUEUED_LINES && len < sizeof(queued_lines[0]))
-        {
-            memset(queued_lines[queued_line_count], 0, sizeof(queued_lines[0]));
-            memcpy(queued_lines[queued_line_count], data_ptr, len);
-            queued_line_count++;
-        }
-        /* Returning 0 signals the message was accepted by the channel, so
-         * tnc_queue_line() transfers ownership and does not free it (in
-         * production the send_thread consumer frees each msg).  This mock is
-         * that terminal consumer, so it must free the msg or it leaks — which
-         * LeakSanitizer flags in the tnc_send_* tests. */
-        free(send_msgs[0]);
-        return 0;
+    memset(last_queued_line, 0, sizeof(last_queued_line));
+    if (len < sizeof(last_queued_line))
+        memcpy(last_queued_line, data, len);
+    queued_after_tcp_writes = tcp_write_call_count;
+    if (queued_line_count < MAX_QUEUED_LINES && len < sizeof(queued_lines[0]))
+    {
+        memset(queued_lines[queued_line_count], 0, sizeof(queued_lines[0]));
+        memcpy(queued_lines[queued_line_count], data, len);
+        queued_line_count++;
     }
-
-    return -1;
+    queued_total++;
+    return 0;
 }
 
 /* ---- External globals used by tcp_interfaces.c ---- */
@@ -328,7 +322,7 @@ cbuf_handle_t data_rx_buffer_broadcast = NULL;
 
 /* Matches the _Atomic definition in common/mercury_engine.c; a plain
  * volatile here is a conflicting declaration of the same object. */
-_Atomic bool shutdown_ = false;
+_Atomic bool mercury_stop = false;
 arq_info arq_conn = {0};
 
 /* ---- setUp / tearDown ---- */
@@ -342,7 +336,7 @@ void setUp(void)
     captured_cmd_count = 0;
     arq_submit_return = 0;
     memset(last_queued_line, 0, sizeof(last_queued_line));
-    chan_select_call_count = 0;
+    queued_total = 0;
     queued_after_tcp_writes = -1;
     memset(queued_lines, 0, sizeof(queued_lines));
     queued_line_count = 0;
@@ -356,9 +350,8 @@ void setUp(void)
     mock_kiss_last_command_val = CMD_DATA;
     atomic_store_explicit(&bcast_reply_cmd, CMD_DATA, memory_order_relaxed);
 
-    /* tnc_queue_line() needs tnc_tx_chan non-NULL */
-    static chan_t dummy_chan;
-    tnc_tx_chan = &dummy_chan;
+    /* tnc_queue_line() refuses lines until the queue is open */
+    atomic_store_explicit(&tnc_txq_open, true, memory_order_release);
 
     /* Reset dedup */
     atomic_store_explicit(&tnc_last_buffer_sent, -1, memory_order_relaxed);
@@ -375,6 +368,10 @@ void setUp(void)
     mock_listen_mode_calls = 0;
     mock_listen_mode_rc    = 0;
     mock_listen_mode_cur   = FREEDV_MODE_DATAC15;
+
+    /* Monitor mode */
+    mock_monitor_enabled    = false;
+    mock_monitor_set_calls  = 0;
 }
 
 void tearDown(void) { }
@@ -630,6 +627,102 @@ void test_cmd_mode_query_reports_index_and_name(void)
     TEST_ASSERT_EQUAL_INT(0, mock_listen_mode_calls);
 }
 
+/* ---- MONITOR: the passive all-modes decoder (VARA-monitor style) ---- */
+
+void test_cmd_monitor_on(void)
+{
+    char cmd[] = "MONITOR ON";
+    execute_control_command(cmd);
+
+    assert_ok_response();
+    TEST_ASSERT_EQUAL_INT(1, mock_monitor_set_calls);
+    TEST_ASSERT_TRUE(mock_monitor_enabled);
+}
+
+void test_cmd_monitor_off(void)
+{
+    mock_monitor_enabled = true;
+    char cmd[] = "MONITOR OFF";
+    execute_control_command(cmd);
+
+    assert_ok_response();
+    TEST_ASSERT_EQUAL_INT(1, mock_monitor_set_calls);
+    TEST_ASSERT_FALSE(mock_monitor_enabled);
+}
+
+void test_cmd_monitor_query_reports_on(void)
+{
+    mock_monitor_enabled = true;
+    char cmd[] = "MONITOR";
+    execute_control_command(cmd);
+
+    TEST_ASSERT_EQUAL(1, tcp_write_call_count);
+    TEST_ASSERT_EQUAL_STRING_LEN("MONITOR ON\r", (char *)last_tcp_write_buf, 11);
+    TEST_ASSERT_EQUAL_INT(0, mock_monitor_set_calls);
+}
+
+void test_cmd_monitor_query_reports_off(void)
+{
+    mock_monitor_enabled = false;
+    char cmd[] = "MONITOR";
+    execute_control_command(cmd);
+
+    TEST_ASSERT_EQUAL(1, tcp_write_call_count);
+    TEST_ASSERT_EQUAL_STRING_LEN("MONITOR OFF\r", (char *)last_tcp_write_buf, 12);
+    TEST_ASSERT_EQUAL_INT(0, mock_monitor_set_calls);
+}
+
+void test_cmd_monitor_invalid_argument(void)
+{
+    char cmd[] = "MONITOR MAYBE";
+    execute_control_command(cmd);
+
+    assert_wrong_response();
+    TEST_ASSERT_EQUAL_INT(0, mock_monitor_set_calls);
+}
+
+/* The argument must be the whole word, case-insensitive: its second letter
+ * must not decide ("MONITOR XN" must not turn the monitor on). */
+void test_cmd_monitor_second_letter_is_not_enough(void)
+{
+    char cmd[] = "MONITOR XN";
+    execute_control_command(cmd);
+
+    assert_wrong_response();
+    TEST_ASSERT_EQUAL_INT(0, mock_monitor_set_calls);
+}
+
+void test_cmd_monitor_on_is_case_insensitive(void)
+{
+    char cmd[] = "MONITOR on";
+    execute_control_command(cmd);
+
+    assert_ok_response();
+    TEST_ASSERT_EQUAL_INT(1, mock_monitor_set_calls);
+    TEST_ASSERT_TRUE(mock_monitor_enabled);
+}
+
+void test_cmd_monitor_off_is_case_insensitive(void)
+{
+    mock_monitor_enabled = true;
+    char cmd[] = "MONITOR oFf";
+    execute_control_command(cmd);
+
+    assert_ok_response();
+    TEST_ASSERT_EQUAL_INT(1, mock_monitor_set_calls);
+    TEST_ASSERT_FALSE(mock_monitor_enabled);
+}
+
+/* A command whose name merely starts with "MONITOR" must not match. */
+void test_cmd_monitor_prefix_is_not_matched(void)
+{
+    char cmd[] = "MONITORING";
+    execute_control_command(cmd);
+
+    assert_wrong_response();
+    TEST_ASSERT_EQUAL_INT(0, mock_monitor_set_calls);
+}
+
 void test_cmd_chat_on(void)
 {
     char cmd[] = "CHAT ON";
@@ -771,6 +864,21 @@ void test_tnc_send_buffer(void)
     TEST_ASSERT_EQUAL_STRING("BUFFER 1234\r", last_queued_line);
 }
 
+/* A VARA client gives up when no BUFFER comes for a minute while its data
+ * waits (Pat: "write: buffer timeout"), and a carousel block's bytes are
+ * confirmed only when the whole block is through: in a session, with bytes
+ * to confirm and no BUFFER line for 50 s, the count is said again; otherwise
+ * BUFFER goes only when it changes (#397). */
+void test_tnc_buffer_report_repeats_unchanged_backlog(void)
+{
+    TEST_ASSERT_TRUE(tnc_buffer_report_due(1322, -1, true, 1000, 0));          /* first */
+    TEST_ASSERT_TRUE(tnc_buffer_report_due(800, 1322, true, 1000, 900));       /* changed */
+    TEST_ASSERT_FALSE(tnc_buffer_report_due(1322, 1322, true, 50899, 900));    /* 49.999 s */
+    TEST_ASSERT_TRUE(tnc_buffer_report_due(1322, 1322, true, 50900, 900));     /* 50 s */
+    TEST_ASSERT_FALSE(tnc_buffer_report_due(1322, 1322, false, 90000, 900));   /* no session */
+    TEST_ASSERT_FALSE(tnc_buffer_report_due(0, 0, true, 90000, 900));          /* empty */
+}
+
 void test_tnc_send_sn(void)
 {
     tnc_send_sn(5.5f);
@@ -803,6 +911,24 @@ void test_tnc_send_registered(void)
 {
     tnc_send_registered("TESTA");
     TEST_ASSERT_EQUAL_STRING("REGISTERED TESTA\r", last_queued_line);
+}
+
+void test_tnc_send_monitor(void)
+{
+    tnc_send_monitor("DATAC17", "DATA", "SID=1 SEQ=5 ACK=4 LEN=1180", 12.3f);
+    TEST_ASSERT_EQUAL_STRING("MONITOR DATAC17 DATA SID=1 SEQ=5 ACK=4 LEN=1180 SNR=12.3\r",
+                             last_queued_line);
+}
+
+/* A busy band brings MONITOR lines by the dozen: every one is queued, and so
+ * is the host's state line after them -- the control queue drops nothing. */
+void test_tnc_send_monitor_never_drops_a_line(void)
+{
+    for (int i = 0; i < 300; i++)                 /* the old channel held 256 */
+        tnc_send_monitor("DATAC17", "DATA", "SID=1", 10.0f);
+    tnc_send_busy(true);
+    TEST_ASSERT_EQUAL_INT(301, queued_total);
+    TEST_ASSERT_EQUAL_STRING("BUSY ON\r", last_queued_line);
 }
 
 /* ---- VARA compatibility command tests ---- */
@@ -930,6 +1056,76 @@ void test_cmd_callint_negative(void)
  * This used to be passed through unchanged, inferred from the payload's first
  * byte.  A sender that means "this is a modem frame" now says so with
  * CMD_MODEM_FRAME; CMD_DATA no longer carries a second meaning. */
+/* A host's broadcast chat line (mercury_host_chat_send): framed as a client's
+ * CMD_DATA message -- header, length, padded to the frame -- without touching
+ * the TCP client's reply framing, and refused, never truncated, past one
+ * frame. */
+void test_broadcast_send_message_frames_or_refuses(void)
+{
+    const size_t fsz = 30;
+    broadcast_frame_size_cfg = 0;
+    TEST_ASSERT_EQUAL_INT(-1, broadcast_send_message((const uint8_t *)"hi", 2));   /* no mode yet */
+
+    broadcast_frame_size_cfg = fsz;
+    atomic_store_explicit(&bcast_reply_cmd, CMD_AX25CALLSIGN, memory_order_relaxed);
+    TEST_ASSERT_EQUAL_size_t(fsz - 3, broadcast_message_max());
+    TEST_ASSERT_EQUAL_INT(0, broadcast_send_message((const uint8_t *)"hello", 5));
+    TEST_ASSERT_EQUAL_size_t(fsz, last_write_buffer_len);
+    TEST_ASSERT_EQUAL_HEX8(PACKET_TYPE_BROADCAST_DATA, frame_header_packet_type(last_write_buffer_data[0]));
+    TEST_ASSERT_TRUE(frame_header_extension(last_write_buffer_data[0]) & BCAST_EXT_LEN_PREFIX);
+    TEST_ASSERT_EQUAL_HEX8(0, last_write_buffer_data[1]);
+    TEST_ASSERT_EQUAL_HEX8(5, last_write_buffer_data[2]);
+    TEST_ASSERT_EQUAL_MEMORY("hello", last_write_buffer_data + 3, 5);
+    TEST_ASSERT_EQUAL_HEX8(CMD_AX25CALLSIGN, atomic_load(&bcast_reply_cmd));      /* untouched */
+
+    int calls = write_buffer_call_count;
+    uint8_t big[64];
+    memset(big, 'x', sizeof(big));
+    TEST_ASSERT_EQUAL_INT(-2, broadcast_send_message(big, fsz - 2));
+    TEST_ASSERT_EQUAL_INT(calls, write_buffer_call_count);                         /* nothing queued */
+    TEST_ASSERT_EQUAL_INT(0, broadcast_send_message(big, fsz - 3));                /* exactly fits */
+    broadcast_frame_size_cfg = 0;
+}
+
+/* Every decoded broadcast frame: its chat stored once, client or not; the
+ * host's tap sees it; the TCP client's ring gets it only while one is
+ * attached (with none, a full ring stalled the modem's RX thread). */
+static int tap_calls = 0;
+static size_t tap_len = 0;
+static void test_tap(const uint8_t *f, size_t len, int mode, float snr)
+{
+    (void)f; (void)mode; (void)snr; tap_calls++; tap_len = len;
+}
+
+void test_broadcast_rx_frame_stores_taps_and_feeds_the_client(void)
+{
+    const size_t fsz = 30;
+    uint8_t frame[64] = {0};
+    frame[0] = BCAST_HDR_BYTE_LEN;
+    frame[1] = 0; frame[2] = 8;
+    memcpy(frame + 3, "hi there", 8);
+
+    feed_count = 0; tap_calls = 0;
+    int writes = write_buffer_call_count;
+    atomic_store(&bcast_client_present, false);
+    broadcast_set_rx_tap(test_tap);
+    broadcast_rx_frame(frame, fsz, 1, 3.0f);
+    TEST_ASSERT_EQUAL_INT(1, feed_count);
+    TEST_ASSERT_EQUAL_STRING("bcast", last_feed_plane);
+    TEST_ASSERT_EQUAL_STRING("rx", last_feed_dir);
+    TEST_ASSERT_EQUAL_STRING("hi there", last_feed_text);
+    TEST_ASSERT_EQUAL_INT(1, tap_calls);
+    TEST_ASSERT_EQUAL_size_t(fsz, tap_len);
+    TEST_ASSERT_EQUAL_INT(writes, write_buffer_call_count);      /* no client: not queued */
+
+    atomic_store(&bcast_client_present, true);
+    broadcast_rx_frame(frame, fsz, 1, 3.0f);
+    TEST_ASSERT_EQUAL_INT(writes + 1, write_buffer_call_count);  /* a client: queued */
+    TEST_ASSERT_EQUAL_INT(2, feed_count);                        /* stored once a frame */
+    atomic_store(&bcast_client_present, false);
+    broadcast_set_rx_tap(NULL);
+}
+
 void test_bcast_rx_cmd_data_exact_size(void)
 {
     const size_t fsz = 10;
@@ -1571,7 +1767,7 @@ static void broadcast_shutdown_case(int client_mode)
     TEST_ASSERT_EQUAL_INT(0, getsockname(probe, (struct sockaddr *)&addr, &len));
     int port = ntohs(addr.sin_port);
     close(probe);
-    shutdown_ = false;
+    mercury_stop = false;
     uint8_t backing[128] = {0};
     if (client_mode == 3)
     {
@@ -1616,7 +1812,7 @@ static void broadcast_shutdown_case(int client_mode)
         client = -1;
     }
     uint64_t start = monotonic_ms();
-    shutdown_ = true;
+    mercury_stop = true;
     pthread_join(server, NULL);
     alarm(0);
     if (client >= 0)
@@ -1630,7 +1826,7 @@ static void broadcast_shutdown_case(int client_mode)
         data_rx_buffer_broadcast = NULL;
         race_enabled = false;
     }
-    shutdown_ = false;
+    mercury_stop = false;
 }
 
 void test_bcast_disconnect_during_buffer_read(void) { broadcast_shutdown_case(3); }
@@ -1682,18 +1878,18 @@ void test_data_client_connect_discards_stale_rx(void)
     bool reactor_gave_up = false;
     alarm(10);
     /* ~1 run in 150 lost the probed pair to another process before the
-     * reactor bound it; the reactor then gave up (shutdown_) and nothing ever
+     * reactor bound it; the reactor then gave up (mercury_stop) and nothing ever
      * answered.  Start again on a fresh pair instead of failing. */
     for (int attempt = 0; attempt < 5 && client < 0; attempt++)
     {
         base = free_port_pair();
         TEST_ASSERT_TRUE_MESSAGE(base > 0, "no free port pair");
-        shutdown_ = false;
+        mercury_stop = false;
         discard_stale_rx_calls = 0;
         TEST_ASSERT_EQUAL_INT(0, pthread_create(&reactor, NULL, arq_reactor_thread, &base));
 
         addr.sin_port = htons((uint16_t)(base + 1));
-        for (int i = 0; i < 200 && client < 0 && !shutdown_; ++i)
+        for (int i = 0; i < 200 && client < 0 && !mercury_stop; ++i)
         {
             client = socket(AF_INET, SOCK_STREAM, 0);
             if (connect(client, (struct sockaddr *)&addr, sizeof(addr)) != 0)
@@ -1705,8 +1901,8 @@ void test_data_client_connect_discards_stale_rx(void)
         }
         if (client < 0)
         {
-            reactor_gave_up = shutdown_;
-            shutdown_ = true;
+            reactor_gave_up = mercury_stop;
+            mercury_stop = true;
             pthread_join(reactor, NULL);
         }
     }
@@ -1716,11 +1912,11 @@ void test_data_client_connect_discards_stale_rx(void)
     for (int i = 0; i < 100 && discard_stale_rx_calls == 0; ++i)
         usleep(10000);
 
-    shutdown_ = true;
+    mercury_stop = true;
     pthread_join(reactor, NULL);
     alarm(0);
     close(client);
-    shutdown_ = false;
+    mercury_stop = false;
     TEST_ASSERT_EQUAL_INT_MESSAGE(1, discard_stale_rx_calls,
         "a data client connected without stale RX being discarded");
 }
@@ -1737,20 +1933,20 @@ void test_bcast_shutdown_backpressured_send(void)
     int pair[2];
     TEST_ASSERT_EQUAL_INT(0, socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
     TEST_ASSERT_EQUAL_INT(0, set_nonblocking(pair[0]));
-    shutdown_ = false;
+    mercury_stop = false;
     bcast_client_done = false;
     pthread_t sender;
     alarm(5);
     TEST_ASSERT_EQUAL_INT(0, pthread_create(&sender, NULL, blocked_broadcast_send, &pair[0]));
     usleep(200000);
     uint64_t start = monotonic_ms();
-    shutdown_ = true;
+    mercury_stop = true;
     pthread_join(sender, NULL);
     alarm(0);
     close(pair[0]);
     close(pair[1]);
     TEST_ASSERT_TRUE(monotonic_ms() - start < 1000);
-    shutdown_ = false;
+    mercury_stop = false;
 }
 
 int main(void)
@@ -1784,6 +1980,15 @@ int main(void)
     RUN_TEST(test_cmd_mode_busy_is_not_ok);
     RUN_TEST(test_cmd_mode_unsupported_mode_is_wrong);
     RUN_TEST(test_cmd_mode_query_reports_index_and_name);
+    RUN_TEST(test_cmd_monitor_on);
+    RUN_TEST(test_cmd_monitor_off);
+    RUN_TEST(test_cmd_monitor_query_reports_on);
+    RUN_TEST(test_cmd_monitor_query_reports_off);
+    RUN_TEST(test_cmd_monitor_invalid_argument);
+    RUN_TEST(test_cmd_monitor_second_letter_is_not_enough);
+    RUN_TEST(test_cmd_monitor_on_is_case_insensitive);
+    RUN_TEST(test_cmd_monitor_off_is_case_insensitive);
+    RUN_TEST(test_cmd_monitor_prefix_is_not_matched);
     RUN_TEST(test_cmd_chat_on);
     RUN_TEST(test_cmd_bw500);
     RUN_TEST(test_cmd_bw2300);
@@ -1812,12 +2017,17 @@ int main(void)
     RUN_TEST(test_tnc_send_pending);
     RUN_TEST(test_tnc_send_cancelpending);
     RUN_TEST(test_tnc_send_buffer);
+    RUN_TEST(test_tnc_buffer_report_repeats_unchanged_backlog);
     RUN_TEST(test_tnc_send_sn);
     RUN_TEST(test_tnc_send_bitrate);
     RUN_TEST(test_tnc_send_connected);
     RUN_TEST(test_tnc_send_cqframe);
     RUN_TEST(test_tnc_send_registered);
+    RUN_TEST(test_tnc_send_monitor);
+    RUN_TEST(test_tnc_send_monitor_never_drops_a_line);
     /* Broadcast framing helper tests */
+    RUN_TEST(test_broadcast_send_message_frames_or_refuses);
+    RUN_TEST(test_broadcast_rx_frame_stores_taps_and_feeds_the_client);
     RUN_TEST(test_bcast_rx_cmd_data_exact_size);
     RUN_TEST(test_bcast_rx_cmd_data_0x60_is_not_special);
     RUN_TEST(test_bcast_rx_cmd_data_short_lowercase_wrapped);

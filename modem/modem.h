@@ -27,11 +27,12 @@
 #include <stdbool.h>
 
 #include "freedv_api.h"
+#include "modem_backend.h"
 
 #define TAIL_TIME_US 100000 // 100 ms (in microseconds) tail time after sending data
 
 typedef struct generic_modem {
-    struct freedv *freedv;
+    modem_codec_t codec;   /* active backend + instance (freedv, mfsk, ...) */
     int mode;
     size_t payload_bytes_per_modem_frame;
     void *future_extension; // Placeholder for future extensions
@@ -47,10 +48,6 @@ int shutdown_modem(generic_modem_t *g_modem);
 
 // always send the frame size in bytes_in
 int send_modulated_data(generic_modem_t *g_modem, uint8_t *bytes_in, int frames_per_burst);
-int send_modulated_chain(generic_modem_t *g_modem,
-                         int mode_a, const uint8_t *bytes_a, int frames_a,
-                         int mode_b, const uint8_t *bytes_b, int frames_b,
-                         int gap_ms);
 
 int receive_modulated_data(generic_modem_t *g_modem, uint8_t *bytes_out, size_t *nbytes_out);
 
@@ -103,6 +100,11 @@ int  modem_get_tx_delay_ms(void);
 // silent.
 float modem_get_tx_peak_dbfs(void);
 
+// The carrier offset the last frame decoded arrived at, in Hz (positive: above
+// nominal), and how long ago that was.  False until a decoder has measured
+// one.  Either pointer may be NULL.
+bool modem_get_rx_freq_offset(float *hz, uint64_t *age_ms);
+
 // --- ATU tuning carrier (host "TUNE" command) ---
 // Key the transmitter and emit a steady ~1 kHz tone so an antenna tuner can
 // find a match, VARA-style. `dbfs` is the absolute level at the sound card in
@@ -127,6 +129,8 @@ float modem_get_tx_peak_dbfs(void);
 #define MODEM_LISTEN_MODE_BUSY  (-2)  /* an ARQ session is up; ladder owns mode */
 int    modem_set_listen_mode(int mode);
 int    modem_get_listen_mode(void);
+/* Can the listen mode be set to this mode at runtime (MODE)? */
+bool   modem_listen_mode_switchable(int mode);
 size_t modem_get_broadcast_frame_size(void);
 
 int   modem_tune_start(float dbfs);
@@ -137,5 +141,13 @@ void  modem_tune_stop(void);
 bool  modem_tune_active(void);
 // Most recently requested tuning level in dBFS (what "TUNE ?" reports).
 float modem_tune_level_dbfs(void);
+
+// Monitor mode: decode EVERY Mercury mode in parallel and report each decoded
+// frame to the host as a "MONITOR ..." line on the control port.  Passive by
+// design -- the monitor decoders are separate instances that never feed the
+// ARQ FSM, so nothing is acknowledged and the transmitter is never keyed on
+// account of a monitored frame.
+void modem_set_monitor_enabled(bool enabled);
+bool modem_get_monitor_enabled(void);
 
 #endif // MODEM_H

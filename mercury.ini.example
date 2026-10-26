@@ -47,8 +47,11 @@ output_device =
 ; Capture input channel: left, right, or stereo (default: left)
 capture_channel = left
 
-; Sound system / IO API: auto, alsa, pulse, dsound, wasapi, oss, coreaudio, aaudio, shm, null, fifo
+; Sound system / IO API: auto, alsa, pulse, dsound, wasapi, oss, coreaudio, aaudio, hl2, shm, null, fifo
 ; (default: auto — alsa on Linux, dsound on Windows)
+; hl2 is a Hermes-Lite 2 on the network, as radio and sound card: input_device
+; is "auto" (the first that answers a broadcast) or its address; see [hl2]
+; below and docs/HERMES-LITE-2.md.
 ; null is a developer/test backend: RX silence, TX discarded.
 ; fifo is a developer/test backend: raw s32le PCM at 8 kHz via input_device/output_device.
 sound_system = auto
@@ -60,8 +63,20 @@ arq_tcp_base_port = 8300
 ; Broadcast TCP port (default: 8100)
 broadcast_tcp_port = 8100
 
+; Default station callsign, used every startup until a connected client sends
+; its own MYCALL.  Leave empty (the default) for none, in which case the
+; embedded chat client falls back to "NOCALL".  Up to 15 characters.
+; The embedded chat client saves the callsign you type back here, so it does
+; not need to be edited by hand (issue #381).
+;callsign = PU2UIT
+
 ; Verbose mode (default: false)
 verbose = false
+
+; Trace mode (default: false). Implies verbose; also logs the raw bytes of
+; every decoded connect frame (TRACE log level), so you can watch who is
+; calling whom on the channel.
+trace = false
 
 ; FreeDV modem verbosity level, 0 to 3 (default: 0)
 freedv_verbosity = 0
@@ -78,11 +93,13 @@ method = none
 
 ; Backend endpoint. For serial use a serial device (for example COM7 or
 ; /dev/ttyUSB0). For Hamlib use its serial device or ip:port endpoint.
+; Where there is no /dev/ttyUSB* (Android, a phone kernel without the
+; chip's driver) a Hamlib with usb_serial takes the USB chip itself:
+; usb:VVVV:PPPP[:SERIAL][@INTERFACE], e.g. "usb:10c4:ea60:IC-7100 02010347 A"
+; (needs read/write access to its /dev/bus/usb node).
 device =
 
-; The remaining settings are used only by method=hamlib.
-; Run mercury -K to list supported model IDs.
-; Which modem-control line keys the radio: rts (default), dtr, or both.
+; method=serial: which modem-control line keys the radio: rts (default), dtr, or both.
 ; Several interfaces, the AIOC included, need BOTH driven together.
 ;line = rts
 
@@ -93,6 +110,8 @@ device =
 ; CM108 GPIO pin, 1..4.  GPIO3 is the de-facto standard.
 ;cm108_gpio = 3
 
+; The settings below are used only by method=hamlib.
+; Run mercury -K to list supported model IDs.
 hamlib_model = -1
 
 ; 0 uses the Hamlib model default. Must match the radio's CAT rate when set.
@@ -100,6 +119,13 @@ hamlib_serial_speed = 0
 
 ; 0=NONE, 1=BUG, 2=ERR, 3=WARN, 4=VERBOSE, 5=TRACE, 6=CACHE
 hamlib_log_level = 0
+
+; On a serial CAT port Mercury holds RTS and DTR low: many rigs (IC-7300 with
+; USB SEND on RTS/DTR, for one) otherwise transmit for as long as the port is
+; open.  Lines used for PTT, or needed high (interfaces powered from DTR),
+; are set here, together with any other Hamlib setting, as rigctl --set-conf
+; takes them: key=value[,key=value...].  For example:
+;hamlib_conf = dtr_state=ON,civaddr=0x94
 
 [audio]
 
@@ -122,18 +148,13 @@ tx_delay_ms = 10
 
 [arq]
 
-; ARQ link no-progress disconnect budget (seconds, default: 180).
-; When data-retry slots exhaust on a frame, Mercury no longer disconnects
-; immediately — it resets the retry counter and forces a payload-mode
-; downgrade.  The link only drops when wall-clock since the last ACK that
-; advanced the sequence number exceeds this budget, OR when the keepalive
-; miss limit is reached (5 * 20s = 100s by default).  180s sits just above
-; the keepalive timeout as a safety net for the asymmetric case where peer
-; keepalives still arrive but our TX direction has gone one-way.  Raise
-; this for ultra-marginal NVIS work where forward progress can take longer.
-no_progress_timeout_s = 180
+; Older files may still set no_progress_timeout_s, data_retry_slots,
+; mode_hold_after_downgrade_s, ladder_up_successes, retry_downgrade_threshold,
+; keepalive_interval_s, keepalive_miss_limit, peer_payload_hold_s,
+; startup_max_s, channel_guard_ms or iss_post_ack_guard_ms.  They are ignored
+; now (Mercury warns about each one at startup) and can be deleted.
 
-; Absolute cap (seconds, default: 30) on how long an application DISCONNECT
+; Absolute cap (seconds, default: 45) on how long an application DISCONNECT
 ; may stay deferred while Mercury drains the last queued TX bytes.  When the
 ; host (e.g. BPQ32) ends a BBS forwarding session, Mercury finishes sending
 ; any buffered data, then completes a clean air-side DISCONNECT handshake.
@@ -141,45 +162,10 @@ no_progress_timeout_s = 180
 ; the session is stuck ping-ponging — preventing the rig from being keyed
 ; indefinitely after the host has already disconnected.  On a healthy link
 ; the drain finishes in seconds, so this only bites on a stuck session.
+; This is the least the drain gets: on a slow rung it is stretched to about
+; three exchanges there (about 2 minutes at the MFSK floor, where one exchange
+; takes 40-50 s), still bounded.
 disconnect_drain_timeout_s = 30
-
-; Number of DATA-frame retries before a downgrade cycle (default 10, range 1..64).
-; Affects the data plane only; connection-setup (CALL/ACCEPT) retries keep their
-; short defaults so a failed connect gives up quickly.  Use the RETRIES TNC
-; command at runtime to widen CALL/ACCEPT/DATA retries together.
-data_retry_slots = 10
-
-; Seconds to hold the lower mode after a forced downgrade (default 6, range 0..60).
-mode_hold_after_downgrade_s = 6
-
-; Clean ACKs required to step the speed ladder up one level (default 2, range 1..16).
-ladder_up_successes = 2
-
-; Consecutive retries that force a one-step downgrade (default 2, range 1..16).
-retry_downgrade_threshold = 2
-
-; IRS response guard after decoding a frame, in ms (default 700, range 200..3000).
-; Raise if your radio's TX-to-RX switch is slow and you lose ACKs.
-channel_guard_ms = 700
-
-; ISS guard before resuming DATA TX after an ACK, in ms (default 900, range 200..3000).
-iss_post_ack_guard_ms = 900
-
-; Keepalive transmit interval in seconds (default 20, range 5..120).
-keepalive_interval_s = 20
-
-; Missed keepalives before the link is dropped (default 5, range 2..20).
-keepalive_miss_limit = 5
-
-; Seconds to hold the peer's payload mode after activity before reverting
-; (default 15, range 1..120).  Reduce (e.g. 8-10) if you see long gaps between
-; turns; this also scales the IRS inactivity probe (hold x 5).
-peer_payload_hold_s = 15
-
-; Control-mode-only startup window in seconds (default 10, range 2..60).
-; Only DATAC16 is used until the link is proven stable; raise if the initial
-; handshake (e.g. UUCP) times out before the first data frames get through.
-startup_max_s = 10
 
 ; Deterministic per-node retry stagger, in ms (default 2000, range 0..5000).
 ; The two peers compare the same pair of exchanged callsigns, so exactly one of
@@ -188,6 +174,19 @@ startup_max_s = 10
 ; can hear the other (issue #217), without any random draw or latency tail.
 ; Set to 0 to disable and revert to the old fixed retry cadence.
 retry_stagger_ms = 2000
+
+; Transmit MFSK only (default: false).  For radios that can only transmit FSK
+; (not PSK/QAM) — the QRP Labs QDX, QRPguys AFSK III and similar — which can
+; key constant-envelope MFSK but not the OFDM/QAM payload modes.  When set,
+; this station's CALL/ACCEPT, control frames and payload all transmit on the
+; MFSK floor rung, and its peers keep its transmit direction there for the
+; whole session.  Receive is unaffected: the station still decodes whatever
+; modes its peer can send.  The cost is throughput: the node tops out at the
+; MFSK floor rung (~98 bytes per ~13.5 s burst), which suits low-rate
+; telemetry and relay nodes.  The peer must read the capability (protocol
+; minor 1, after 1.9.20): a station with this set ignores 1.9.20 stations.
+; Stations without it keep talking to 1.9.20.
+mfsk_tx_only = false
 
 [channel]
 ; Channel-busy (occupancy) detector.  Mercury classifies the HF channel as
@@ -256,3 +255,16 @@ enabled = true
 ; Number of recent messages kept in memory (and returned by the HISTORY TNC
 ; command). Valid range: 1..10000. (default: 500)
 max_messages = 500
+
+[hl2]
+; Hermes-Lite 2 (sound_system = hl2).  Mercury tunes it and keys it itself.
+; Dial frequency in Hz, upper sideband.  0 (the default) = unset: the radio
+; receives but never transmits.
+frequency_hz = 0
+; RX LNA gain, -12 .. +48 dB (default 20).  Lower it on "ADC overload".
+rx_gain_db = 20
+; TX drive, 0 .. 255 (default 128, about 2 W; the HL2 uses 16 steps of
+; 0.5 dB, and 0 keys with no RF at all).
+tx_drive = 128
+; The 5 W PA (default true); false = the ~10 mW low-power output.
+pa = true
